@@ -2,7 +2,11 @@ package config_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -292,5 +296,338 @@ func TestSchemaRejects(t *testing.T) {
 				t.Errorf("no error saying %q in:\n%v", tt.want, err)
 			}
 		})
+	}
+}
+
+// reference.yaml shows every lever the schema offers, and unshown lists, by
+// reason, what it can't carry alongside the form it uses. A lever key is a
+// path (a.b, * for any name, [] for an array item, restarting at each $defs
+// entry's name, and [prop=value] for what a then adds when its if holds),
+// then #type for a type alternative or =value for an enum or const value.
+func TestReferenceShowsEveryLever(t *testing.T) {
+	unshown := map[string][]string{
+		"manifests replace the compose file; shown commented out":       {"system#object", "system.manifests"},
+		"within can't be combined with min or max; shown commented out": {"check.metric.within"},
+		"a method only changes the verb sent; POST shows the key": {
+			"check.http.method=GET", "check.http.method=HEAD", "check.http.method=PUT",
+			"check.http.method=PATCH", "check.http.method=DELETE",
+		},
+		"a latency percentile, written like p99":                                 {"measure=p50", "measure=p90", "measure=p95"},
+		"one direction, like request; a third bandwidth fault would add nothing": {"fault[fault=bandwidth].direction=response"},
+	}
+	excused := map[string]bool{}
+	for _, keys := range unshown {
+		for _, k := range keys {
+			excused[k] = true
+		}
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(config.Schema, &root); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("testdata/reference.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc any
+	if err := yaml.Unmarshal(src, &doc); err != nil {
+		t.Fatal(err)
+	}
+	l := newLevers(root["$defs"].(map[string]any))
+	l.offer(root, "")
+	l.show(root, doc, "")
+
+	for _, problem := range slices.Sorted(maps.Keys(l.unknown)) {
+		t.Errorf("the lever walk can't read %s; teach it what that offers", problem)
+	}
+	for _, key := range slices.Sorted(maps.Keys(l.offered)) {
+		switch {
+		case !l.shown[key] && !excused[key]:
+			t.Errorf("reference.yaml doesn't show %s", key)
+		case l.shown[key] && excused[key]:
+			t.Errorf("reference.yaml shows %s; drop it from unshown", key)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(excused)) {
+		if !l.offered[key] {
+			t.Errorf("unshown lists %s, which the schema doesn't offer", key)
+		}
+	}
+}
+
+// levers collects lever keys: offered by the schema, shown by a document.
+// unknown collects what the walk can't account for (a keyword, a $ref, a
+// loop), each with its path, so a schema that outgrows the walk fails
+// rather than offering less. expanded holds the $defs entries offer has
+// walked; each is walked once.
+type levers struct {
+	defs                    map[string]any
+	offered, shown, unknown map[string]bool
+	expanded                map[string]bool
+}
+
+func newLevers(defs map[string]any) *levers {
+	return &levers{defs: defs, offered: map[string]bool{}, shown: map[string]bool{}, unknown: map[string]bool{}, expanded: map[string]bool{}}
+}
+
+// keywords are the schema keywords the walk understands.
+var keywords = map[string]bool{
+	"$ref": true, "enum": true, "const": true, "type": true, "properties": true,
+	"additionalProperties": true, "items": true, "if": true, "then": true, "else": true,
+	"allOf": true, "oneOf": true, "anyOf": true, "dependentSchemas": true, "propertyNames": true,
+	"$schema": true, "$id": true, "$defs": true, "title": true, "description": true,
+	"not": true, "required": true, "dependentRequired": true,
+	"pattern": true, "minLength": true, "minimum": true, "maximum": true,
+	"minItems": true, "uniqueItems": true, "minProperties": true,
+}
+
+// anything stands for every value: views for it take every branch.
+type anything struct{}
+
+// view is a subschema that applies to a value, with the path its keys
+// take.
+type view struct {
+	s    map[string]any
+	path string
+}
+
+// views flattens schema into the subschemas that apply to v at path: the
+// schema, its $defs entry (from the entry's name), and its branches.
+// propertyNames is read only to check it offers no values.
+func (l *levers) views(schema any, path string, v any) []view {
+	_, offering := v.(anything)
+	var vs []view
+	chain := map[string]bool{}
+	var walk func(schema any, path string, names bool)
+	walk = func(schema any, path string, names bool) {
+		s, ok := schema.(map[string]any)
+		if !ok {
+			return
+		}
+		for kw := range s {
+			if !keywords[kw] {
+				l.unknown[path+": keyword "+kw] = true
+			}
+		}
+		if !names {
+			vs = append(vs, view{s, path})
+		} else if len(values(s)) > 0 {
+			l.unknown[path+": values for property names"] = true
+		}
+		if ref, ok := s["$ref"].(string); ok {
+			name := strings.TrimPrefix(ref, "#/$defs/")
+			d, ok := l.defs[name]
+			switch {
+			case !ok:
+				l.unknown[path+": $ref "+ref] = true
+			case chain[name]:
+				l.unknown[path+": $ref "+ref+" loops"] = true
+			case offering && !names && l.expanded[name]:
+			default:
+				if offering && !names {
+					l.expanded[name] = true
+				}
+				chain[name] = true
+				walk(d, name, names)
+				delete(chain, name)
+			}
+		}
+		if pn, ok := s["propertyNames"]; ok {
+			walk(pn, path, true)
+		}
+		for _, b := range branches(s, path, v) {
+			walk(b.s, b.path, names)
+		}
+	}
+	walk(schema, path, false)
+	return vs
+}
+
+// branch is a subschema that applies at its parent's place, with the path
+// its keys take.
+type branch struct {
+	s    any
+	path string
+}
+
+// branches are the subschemas that apply to v alongside s: every allOf,
+// oneOf, anyOf and dependentSchemas entry, and then or else. When if tests
+// a property's values, then applies to a v holding one of them and keys
+// its levers by that value; else applies otherwise. Any other if takes both.
+func branches(s map[string]any, path string, v any) []branch {
+	var bs []branch
+	prop, vals := condition(s["if"])
+	if prop == "" {
+		bs = append(bs, branch{s["then"], path}, branch{s["else"], path})
+	} else {
+		m, _ := v.(map[string]any)
+		_, all := v.(anything)
+		held := false
+		for _, val := range vals {
+			if all || (m != nil && fmt.Sprint(m[prop]) == fmt.Sprint(val)) {
+				held = !all
+				bs = append(bs, branch{s["then"], fmt.Sprintf("%s[%s=%v]", path, prop, val)})
+			}
+		}
+		if !held {
+			bs = append(bs, branch{s["else"], path})
+		}
+	}
+	for _, kw := range []string{"allOf", "oneOf", "anyOf"} {
+		list, _ := s[kw].([]any)
+		for _, b := range list {
+			bs = append(bs, branch{b, path})
+		}
+	}
+	deps, _ := s["dependentSchemas"].(map[string]any)
+	for _, b := range deps {
+		bs = append(bs, branch{b, path})
+	}
+	return bs
+}
+
+// condition returns the property an if tests and the values it accepts, or
+// "" unless the if is exactly that: one required property whose schema only
+// lists values. An if with more to it could fail where this says it holds,
+// and over-show a lever.
+func condition(ifSchema any) (string, []any) {
+	s, _ := ifSchema.(map[string]any)
+	props, _ := s["properties"].(map[string]any)
+	required, _ := s["required"].([]any)
+	if len(s) != 2 || len(props) != 1 || len(required) != 1 {
+		return "", nil
+	}
+	prop, _ := required[0].(string)
+	ps, _ := props[prop].(map[string]any)
+	if len(ps) != 1 || len(values(ps)) == 0 {
+		return "", nil
+	}
+	return prop, values(ps)
+}
+
+// values are the enum and const values a schema allows.
+func values(s map[string]any) []any {
+	vs, _ := s["enum"].([]any)
+	if c, ok := s["const"]; ok {
+		vs = append(vs, c)
+	}
+	return vs
+}
+
+// sub returns the subschema s gives key: its property, or else
+// additionalProperties, and the path segment for it. A false subschema
+// allows nothing, so it offers nothing.
+func sub(s map[string]any, key string) (any, string, bool) {
+	props, _ := s["properties"].(map[string]any)
+	if p, ok := props[key]; ok {
+		return p, key, p != false
+	}
+	ap, ok := s["additionalProperties"]
+	return ap, "*", ok && ap != false
+}
+
+// offer adds every key the schema offers at path.
+func (l *levers) offer(schema any, path string) {
+	for _, vw := range l.views(schema, path, anything{}) {
+		for _, v := range values(vw.s) {
+			l.offered[valueKey(vw.path, v)] = true
+		}
+		types, _ := vw.s["type"].([]any)
+		for _, typ := range types {
+			l.offered[typeKey(vw.path, typ)] = true
+		}
+		props, _ := vw.s["properties"].(map[string]any)
+		keys := slices.Collect(maps.Keys(props))
+		if _, ok := vw.s["additionalProperties"]; ok {
+			keys = append(keys, "*")
+		}
+		for _, k := range keys {
+			if s, seg, ok := sub(vw.s, k); ok {
+				l.offered[join(vw.path, seg)] = true
+				l.offer(s, join(vw.path, seg))
+			}
+		}
+		l.offer(vw.s["items"], vw.path+"[]")
+	}
+}
+
+// show adds the keys value v exercises under schema at path.
+func (l *levers) show(schema, v any, path string) {
+	for _, vw := range l.views(schema, path, v) {
+		for _, typ := range jsonTypes(v) {
+			l.shown[typeKey(vw.path, typ)] = true
+		}
+		switch v := v.(type) {
+		case map[string]any:
+			for k, child := range v {
+				if s, seg, ok := sub(vw.s, k); ok {
+					l.shown[join(vw.path, seg)] = true
+					l.show(s, child, join(vw.path, seg))
+				}
+			}
+		case []any:
+			for _, item := range v {
+				l.show(vw.s["items"], item, vw.path+"[]")
+			}
+		default:
+			l.shown[valueKey(vw.path, v)] = true
+		}
+	}
+}
+
+func join(path, key string) string {
+	if path == "" {
+		return key
+	}
+	return path + "." + key
+}
+
+func valueKey(path string, v any) string { return fmt.Sprintf("%s=%v", path, v) }
+
+func typeKey(path string, typ any) string { return fmt.Sprintf("%s#%v", path, typ) }
+
+// jsonTypes names the JSON Schema types a decoded YAML value matches.
+func jsonTypes(v any) []string {
+	switch v.(type) {
+	case nil:
+		return []string{"null"}
+	case bool:
+		return []string{"boolean"}
+	case int:
+		return []string{"integer", "number"}
+	case float64:
+		return []string{"number"}
+	case string:
+		return []string{"string"}
+	case []any:
+		return []string{"array"}
+	case map[string]any:
+		return []string{"object"}
+	}
+	return nil
+}
+
+// Only a plain property test keys a then by value; anything more is read
+// as an untested if.
+func TestCondition(t *testing.T) {
+	tests := []struct{ name, ifSchema, want string }{
+		{"const", `{"required": ["fault"], "properties": {"fault": {"const": "reset"}}}`, "fault"},
+		{"enum", `{"required": ["fault"], "properties": {"fault": {"enum": ["down", "partition"]}}}`, "fault"},
+		{"not required", `{"properties": {"fault": {"const": "reset"}}}`, ""},
+		{"another keyword", `{"required": ["fault"], "properties": {"fault": {"const": "reset"}}, "minProperties": 3}`, ""},
+		{"another required property", `{"required": ["fault", "rate"], "properties": {"fault": {"const": "reset"}}}`, ""},
+		{"required names another property", `{"required": ["rate"], "properties": {"fault": {"const": "reset"}}}`, ""},
+		{"more than values", `{"required": ["fault"], "properties": {"fault": {"const": "reset", "pattern": "x"}}}`, ""},
+		{"a type", `{"type": "string"}`, ""},
+	}
+	for _, tt := range tests {
+		var s any
+		if err := json.Unmarshal([]byte(tt.ifSchema), &s); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := condition(s); got != tt.want {
+			t.Errorf("%s: condition = %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
