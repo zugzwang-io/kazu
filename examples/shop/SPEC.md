@@ -279,7 +279,7 @@ Each row runs with a fixed `--seed`, so a failing row prints the `kazu replay` c
 ```
 examples/shop/
   SPEC.md                 # this file
-  kazu.yaml               # step 2
+  kazu.yaml               # step 1; the full config in step 2
   checks/shop.py          # step 2; mounted into the kazu-python SDK image
   safety/                 # one config per mechanics row: safety/<row>.yaml
   expectations.yaml       # recorded outcomes of every row
@@ -304,9 +304,9 @@ A separate Go module keeps the services' dependencies out of Kazu's `go.mod`, an
 
 | Step | Shop adds | Rows |
 |---|---|---|
-| 1 | `checkout` (with reconciler), `payments` (with shedding), `postgres`, `fakestripe`, schema, compose, the shop test suite; `load/traffic.js` with the Kazu config; `NO_RECONNECT`; `PAYMENTS_BY_IP` trap with the e2e gate | V0, S1–S3, S14 |
-| 2 | `kazu.yaml` + `checks/shop.py`; `fraud` (gRPC); the per-flag test run; redesign or replace `RETRY_NEW_KEY` and `TIMEOUT_AS_FAILURE`, which the integration suite catches (V1 and V2 use them; mechanics rows S4 and S12 can keep them, since those rows test Kazu, not the bug) | V1, V2 |
-| 3 | `NO_DEADLINE_PROPAGATION`, `SHARED_POOL`, `RACE_P`, `NO_SHEDDING`, `SCHEMA_V2` trap, `expectations.yaml` asserter | V3, V6, V9, V10, S4–S9 |
+| 1 | `checkout` (with reconciler), `payments` (with shedding), `postgres`, `fakestripe`, schema, compose, the shop test suite; `load/traffic.js` with the step-1 `kazu.yaml`; `NO_RECONNECT`; `PAYMENTS_BY_IP` trap; `expectations.yaml` and its asserter, with the e2e gate | V0, S1–S3, S14 |
+| 2 | the full `kazu.yaml` + `checks/shop.py`; `fraud` (gRPC); the per-flag test run; redesign or replace `RETRY_NEW_KEY` and `TIMEOUT_AS_FAILURE`, which the integration suite catches (V1 and V2 use them; mechanics rows S4 and S12 can keep them, since those rows test Kazu, not the bug) | V1, V2 |
+| 3 | `NO_DEADLINE_PROPAGATION`, `SHARED_POOL`, `RACE_P`, `NO_SHEDDING`, `SCHEMA_V2` trap | V3, V6, V9, V10, S4–S9 |
 | 4 | `worker`, `rabbitmq`, `otel-collector` and telemetry, `UNBOUNDED_RETRY_QUEUE`, `RETRY_NO_BACKOFF`, `POOL_LEAK`, `ACK_BEFORE_WRITE`, `REQUEUE_FOREVER`, `NO_OTEL` trap, `k8s/rendered/` | V4, V5, V7, V8, V11, V12, S10–S13 |
 
 Bug rows run the shop's whole config, which uses only what Kazu implements: the schema accepts only what's built before the first release, so a scenario or check Kazu can't run yet is added when it can, and its rows are marked skipped in `expectations.yaml` until then.
