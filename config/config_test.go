@@ -24,7 +24,7 @@ func TestReference(t *testing.T) {
 		Image:       "grafana/k6:1.0.0",
 		Command:     []string{"run", "/load/traffic.js"},
 		Volumes:     []string{"./load:/load:ro"},
-		Environment: map[string]string{"FLOW": "checkout"},
+		Environment: map[string]string{"FLOW": "checkout", "RATE": "20"},
 	}
 	if !reflect.DeepEqual(cfg.Traffic, wantTraffic) {
 		t.Errorf("traffic = %+v", cfg.Traffic)
@@ -47,7 +47,10 @@ func TestReference(t *testing.T) {
 	if !cfg.Edges[0].UserFacing() || cfg.Edges[1].UserFacing() {
 		t.Error("only edges from traffic are user-facing")
 	}
-	wantConns := []config.Connection{{Name: "postgres", URL: "postgres://postgres:dev@postgres/checkout"}}
+	wantConns := []config.Connection{
+		{Name: "postgres", URL: "postgres://postgres:dev@postgres/checkout"},
+		{Name: "checkout", URL: "http://checkout:8080"},
+	}
 	if !reflect.DeepEqual(cfg.Connections, wantConns) {
 		t.Errorf("connections = %+v", cfg.Connections)
 	}
@@ -55,117 +58,130 @@ func TestReference(t *testing.T) {
 	for _, s := range cfg.Scenarios {
 		names = append(names, s.Name)
 	}
-	wantNames := []string{"slow-payments", "db-blip", "payments-dies-midflight", "double-click", "browse-under-outage", "soak", "rare-errors", "cascading", "late-requests", "lost-answers", "fraud-split"}
+	wantNames := []string{"baseline", "slow-payments", "flaky-network", "payments-crashes", "starved-postgres", "rare-errors", "double-click"}
 	if !reflect.DeepEqual(names, wantNames) {
 		t.Errorf("scenarios in file order = %q", names)
 	}
 
-	slow, _ := cfg.Scenario("slow-payments")
-	wantSlow := config.Fault{Edge: "checkout -> payments", Kind: config.Latency, Direction: config.ResponseDirection, Delay: 300 * time.Millisecond, Jitter: 50 * time.Millisecond, After: 20 * time.Second}
-	if !reflect.DeepEqual(slow.Faults, []config.Fault{wantSlow}) {
-		t.Errorf("slow-payments faults = %+v", slow.Faults)
-	}
-	blip, _ := cfg.Scenario("db-blip")
-	wantBlip := config.Fault{Service: "postgres", Kind: config.Down, After: 20 * time.Second, For: 15 * time.Second}
-	if !reflect.DeepEqual(blip.Faults, []config.Fault{wantBlip}) {
-		t.Errorf("db-blip faults = %+v", blip.Faults)
-	}
-	midflight, _ := cfg.Scenario("payments-dies-midflight")
-	if f := midflight.Faults[0]; f.Service != "payments" || f.Kind != config.Crash || f.AfterRequests != 200 || f.For != 5*time.Second {
-		t.Errorf("payments-dies-midflight fault = %+v", f)
-	}
-	double, _ := cfg.Scenario("double-click")
-	if len(double.Faults) != 0 || !reflect.DeepEqual(double.Env, []config.ServiceEnv{{Service: "traffic", Vars: map[string]string{"DOUBLE_SUBMIT": "1"}}}) {
-		t.Errorf("double-click = %+v", double)
-	}
-	if len(double.Checks) != 2 {
-		t.Fatalf("double-click checks = %+v", double.Checks)
-	}
-	charged := double.Checks[0]
-	wantCharged := []config.Requirement{
-		{Kind: config.SQLRequirement, SQL: &config.SQL{On: "postgres", Query: "select 1 from charges limit 1"}},
-		{Kind: config.RequestsRequirement, Requests: &config.Requests{Edge: "checkout -> payments", Min: 50}},
-	}
-	if charged.Name != "charged_once" || charged.SQL == nil || !strings.HasPrefix(charged.SQL.Query, "select order_id") || !reflect.DeepEqual(charged.Requires, wantCharged) {
-		t.Errorf("charged_once = %+v, requires %+v", charged, charged.Requires)
-	}
-	p99 := double.Checks[1]
-	wantP99 := []config.Requirement{{Kind: config.RequestsRequirement, Requests: &config.Requests{Service: "payments", Min: 200}}}
-	if p99.Name != "payments_p99" || *p99.NoRegression != (config.NoRegression{Service: "payments", Measure: config.P99, Within: 10}) || !reflect.DeepEqual(p99.Requires, wantP99) {
-		t.Errorf("payments_p99 = %+v, requires %+v", p99, p99.Requires)
-	}
-	browse, _ := cfg.Scenario("browse-under-outage")
-	wantEnv := []config.ServiceEnv{{Service: "traffic", Vars: map[string]string{"FLOW": "browse", "RATE": "50"}}}
-	if !reflect.DeepEqual(browse.Env, wantEnv) {
-		t.Errorf("browse-under-outage env = %+v", browse.Env)
-	}
-	soak, _ := cfg.Scenario("soak")
-	if soak.Traffic == nil || !reflect.DeepEqual(soak.Traffic.Command, []string{"run", "/load/soak.js"}) || soak.Traffic.Volumes != nil {
-		t.Errorf("soak = %+v, traffic %+v", soak, soak.Traffic)
-	}
-	if want := []config.ServiceEnv{{Service: "traffic", Vars: map[string]string{"DURATION": "180s"}}}; !reflect.DeepEqual(soak.Env, want) {
-		t.Errorf("soak env = %+v, want traffic's DURATION", soak.Env)
-	}
-	rare, _ := cfg.Scenario("rare-errors")
-	if f := rare.Faults[0]; rare.NotExercised != config.Warn || f.Rate != 1 || f.Code != "UNAVAILABLE" {
-		t.Errorf("rare-errors = %+v", rare)
+	if baseline, _ := cfg.Scenario("baseline"); baseline.Faults != nil || baseline.Checks != nil {
+		t.Errorf("baseline = %+v, want no faults or checks", baseline)
 	}
 
-	cascading, _ := cfg.Scenario("cascading")
+	const pay = "checkout -> payments"
+	slow, _ := cfg.Scenario("slow-payments")
+	wantSlow := []config.Fault{
+		{Edge: pay, Kind: config.Latency, Direction: config.ResponseDirection, Delay: 300 * time.Millisecond, Jitter: 50 * time.Millisecond, After: 20 * time.Second, For: 30 * time.Second},
+		{Edge: pay, Kind: config.Errors, Rate: 10, Code: "503", After: 20 * time.Second, For: 30 * time.Second},
+		{Edge: pay, Kind: config.Latency, Direction: config.RequestDirection, Delay: 1500 * time.Millisecond, After: time.Minute, For: 20 * time.Second},
+	}
+	if !reflect.DeepEqual(slow.Faults, wantSlow) {
+		t.Errorf("slow-payments faults = %+v", slow.Faults)
+	}
+
+	flaky, _ := cfg.Scenario("flaky-network")
+	var directions []string
+	for _, f := range flaky.Faults {
+		directions = append(directions, string(f.Kind)+" "+string(f.Direction))
+	}
+	wantDirections := []string{"reset request", "reset response", "bandwidth both", "bandwidth request"}
+	if !reflect.DeepEqual(directions, wantDirections) {
+		t.Errorf("flaky-network directions = %q", directions)
+	}
+	if f := flaky.Faults; f[0].Rate != 5 || f[2].Limit != 256_000 || f[3].Limit != 1_500_000 {
+		t.Errorf("flaky-network faults = %+v", f)
+	}
+
+	crashes, _ := cfg.Scenario("payments-crashes")
+	if f := crashes.Faults[0]; f.Name != "first-crash" || f.Service != "payments" || f.Kind != config.Crash || f.AfterRequests != 200 || f.For != 5*time.Second {
+		t.Errorf("first-crash = %+v", f)
+	}
 	var from [][]config.Anchor
-	for _, f := range cascading.Faults {
+	for _, f := range crashes.Faults {
 		from = append(from, f.From)
 	}
 	wantFrom := [][]config.Anchor{
 		nil,
-		{{Fault: "slow-pay"}},
-		{{Fault: "slow-pay", Start: true}},
-		{{Fault: "db-down"}, {Fault: "slow-pay", Start: true}},
+		{{Fault: "first-crash"}},
+		{{Fault: "first-crash", Start: true}},
+		{{Fault: "first-crash"}, {Fault: "second-crash", Start: true}},
 	}
-	if !reflect.DeepEqual(from, wantFrom) || cascading.Faults[0].Name != "slow-pay" || cascading.Faults[2].Name != "" {
-		t.Errorf("cascading anchors = %+v", cascading.Faults)
+	if !reflect.DeepEqual(from, wantFrom) {
+		t.Errorf("payments-crashes anchors = %+v", from)
 	}
-	if c := cascading.Checks; len(c) != 1 || c[0].Name != "recovers-5" || c[0].Recovers.Service != "checkout" || c[0].NotExercised != config.Warn || c[0].Requires != nil {
-		t.Errorf("cascading checks = %+v, want recovers-5, numbered after the 4 top-level checks, at warn", c)
+	if f := crashes.Faults[2]; f.Kind != config.Partition || f.Direction != "" || f.For != 10*time.Second {
+		t.Errorf("partition = %+v", f)
+	}
+	if f := crashes.Faults[3]; f.Service != "postgres" || f.Kind != config.Down || f.After != 2*time.Second {
+		t.Errorf("down = %+v", f)
+	}
+	if c := crashes.Checks; len(c) != 1 || c[0].Name != "recovers-5" || c[0].Recovers.Service != "payments" || c[0].NotExercised != config.Warn || c[0].Requires != nil {
+		t.Errorf("payments-crashes checks = %+v, want recovers-5, numbered after the 4 top-level checks, at warn", c)
 	}
 
-	late, _ := cfg.Scenario("late-requests")
-	if f := late.Faults[0]; f.Kind != config.Latency || f.Direction != config.RequestDirection {
-		t.Errorf("late-requests fault = %+v", f)
+	starved, _ := cfg.Scenario("starved-postgres")
+	var kinds []config.FaultKind
+	for _, f := range starved.Faults {
+		kinds = append(kinds, f.Kind)
 	}
-	lost, _ := cfg.Scenario("lost-answers")
-	if f := lost.Faults[0]; f.Kind != config.Reset || f.Direction != config.ResponseDirection || f.Rate != 5 {
-		t.Errorf("lost-answers fault = %+v", f)
+	if !reflect.DeepEqual(kinds, []config.FaultKind{config.CPU, config.Memory, config.DiskFull, config.Pause}) || starved.Faults[0].Load != 90 || starved.Faults[1].Load != 80 {
+		t.Errorf("starved-postgres faults = %+v", starved.Faults)
 	}
-	split, _ := cfg.Scenario("fraud-split")
-	if f := split.Faults[0]; f.Kind != config.Partition || f.Direction != "" || f.For != 10*time.Second {
-		t.Errorf("fraud-split fault = %+v", f)
+
+	rare, _ := cfg.Scenario("rare-errors")
+	if f := rare.Faults[0]; rare.NotExercised != config.Warn || f.Rate != 1 || f.Code != "UNAVAILABLE" {
+		t.Errorf("rare-errors = %+v", rare)
+	}
+	wantPayErrors := []config.Requirement{{Kind: config.RequestsRequirement, Requests: &config.Requests{Service: "payments", Min: 200}}}
+	if c := rare.Checks[0]; c.Name != "payments_errors" || *c.NoRegression != (config.NoRegression{Service: "payments", Measure: config.ErrorRate, Within: 10}) || c.NotExercised != config.Fail || !reflect.DeepEqual(c.Requires, wantPayErrors) {
+		t.Errorf("payments_errors = %+v, requires %+v", c, c.Requires)
+	}
+
+	double, _ := cfg.Scenario("double-click")
+	if double.Faults != nil || double.Traffic == nil || !reflect.DeepEqual(double.Traffic.Command, []string{"run", "/load/double-click.js"}) || double.Traffic.Volumes != nil {
+		t.Errorf("double-click = %+v, traffic %+v", double, double.Traffic)
+	}
+	if want := []config.ServiceEnv{{Service: "payments", Vars: map[string]string{"LOG_CHARGES": "true"}}}; !reflect.DeepEqual(double.Env, want) {
+		t.Errorf("double-click env = %+v", double.Env)
+	}
+	charged := double.Checks[0]
+	wantCharged := []config.Requirement{
+		{Kind: config.SQLRequirement, SQL: &config.SQL{On: "postgres", Query: "select 1 from charges limit 1"}},
+		{Kind: config.RequestsRequirement, Requests: &config.Requests{Edge: pay, Min: 50}},
+	}
+	if charged.Name != "charged_once" || charged.SQL == nil || !strings.HasPrefix(charged.SQL.Query, "select order_id") || !reflect.DeepEqual(charged.Requires, wantCharged) {
+		t.Errorf("charged_once = %+v, requires %+v", charged, charged.Requires)
 	}
 
 	var checks []string
 	for _, c := range cfg.Checks {
 		checks = append(checks, c.Name)
 	}
-	wantChecks := []string{"image-1", "recovers-2", "slo-3", "metric-4"}
+	wantChecks := []string{"invariants", "keyless_order_rejected", "slo-3", "pool_size"}
 	if !reflect.DeepEqual(checks, wantChecks) {
 		t.Errorf("check names = %q", checks)
 	}
-	wantImage := &config.Service{Image: "ghcr.io/zugzwang-io/kazu-python:1", Volumes: []string{"./checks:/checks:ro"}}
+	wantImage := &config.Service{
+		Image:       "ghcr.io/zugzwang-io/kazu-python:1",
+		Command:     []string{"python", "-m", "checks"},
+		Volumes:     []string{"./checks:/checks:ro"},
+		Environment: map[string]string{"CHECKS_DB": "postgres://postgres:dev@postgres/checkout"},
+	}
 	if !reflect.DeepEqual(cfg.Checks[0].Image, wantImage) {
 		t.Errorf("image check = %+v", cfg.Checks[0].Image)
 	}
-	if r := cfg.Checks[1].Recovers; *r != (config.Recovers{Service: "payments", Within: 30 * time.Second}) {
-		t.Errorf("recovers = %+v", r)
+	wantHTTP := config.HTTPRequest{On: "checkout", Method: "POST", Path: "/orders", ExpectStatus: 400, ExpectBody: "Idempotency-Key"}
+	if h := cfg.Checks[1].HTTP; h == nil || *h != wantHTTP {
+		t.Errorf("http check = %+v", h)
 	}
-	if slo := cfg.Checks[2].SLO; slo.Measure != config.ErrorRate || slo.MaxRate != 1 || slo.MaxLatency != 0 {
+	if slo := cfg.Checks[2].SLO; *slo != (config.SLO{Service: "checkout", Measure: config.P99, MaxLatency: 250 * time.Millisecond}) {
 		t.Errorf("slo = %+v", slo)
 	}
-	if m := cfg.Checks[3].Metric; m.Within == nil || *m.Within != 50 || m.Max != nil {
+	if m := cfg.Checks[3].Metric; m.Min == nil || *m.Min != 1 || m.Max == nil || *m.Max != 20 || m.Within != nil || m.NoData != config.Warn {
 		t.Errorf("metric = %+v", m)
 	}
 
 	wantSuites := []config.Suite{
-		{Name: "pr", Scenarios: []string{"slow-payments", "db-blip", "double-click"}},
+		{Name: "pr", Scenarios: []string{"baseline", "slow-payments", "double-click"}},
 		{Name: "release", All: true},
 	}
 	if !reflect.DeepEqual(cfg.Suites, wantSuites) {

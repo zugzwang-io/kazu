@@ -2,7 +2,11 @@ package config_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -293,4 +297,230 @@ func TestSchemaRejects(t *testing.T) {
 			}
 		})
 	}
+}
+
+// reference.yaml shows every lever the schema offers: each property, each
+// form a key can take where the schema lists several types, and each enum
+// or const value. Keys are paths from the nearest $defs entry, so a check
+// property counts wherever a check appears. unshown lists, by reason, what
+// the file can't carry alongside the form it uses.
+func TestReferenceShowsEveryLever(t *testing.T) {
+	unshown := map[string][]string{
+		"manifests replace the compose file; shown commented out":       {"system#object", "system.manifests"},
+		"within can't be combined with min or max; shown commented out": {"check.metric.within"},
+		"a method only changes the verb sent; POST shows the key": {
+			"check.http.method=GET", "check.http.method=HEAD", "check.http.method=PUT",
+			"check.http.method=PATCH", "check.http.method=DELETE",
+		},
+		"a latency percentile, written like p99": {"measure=p50", "measure=p90", "measure=p95"},
+	}
+	excused := map[string]bool{}
+	for _, keys := range unshown {
+		for _, k := range keys {
+			excused[k] = true
+		}
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(config.Schema, &root); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("testdata/reference.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc any
+	if err := yaml.Unmarshal(src, &doc); err != nil {
+		t.Fatal(err)
+	}
+	l := levers{defs: root["$defs"].(map[string]any), offered: map[string]bool{}, shown: map[string]bool{}, unknown: map[string]bool{}}
+	l.offer(root, "")
+	l.show(root, doc, "")
+
+	for _, kw := range slices.Sorted(maps.Keys(l.unknown)) {
+		t.Errorf("the lever walk doesn't know schema keyword %s; teach it what the keyword offers", kw)
+	}
+	for _, key := range slices.Sorted(maps.Keys(l.offered)) {
+		switch {
+		case !l.shown[key] && !excused[key]:
+			t.Errorf("reference.yaml doesn't show %s", key)
+		case l.shown[key] && excused[key]:
+			t.Errorf("reference.yaml shows %s; drop it from unshown", key)
+		}
+	}
+	for key := range excused {
+		if !l.offered[key] {
+			t.Errorf("unshown lists %s, which the schema doesn't offer", key)
+		}
+	}
+}
+
+// levers collects schema keys: offered by the schema, shown by a document.
+// unknown collects keywords and $refs the walk can't account for, so a
+// schema that grows past it fails rather than offering less.
+type levers struct {
+	defs                    map[string]any
+	offered, shown, unknown map[string]bool
+}
+
+// keywords are the schema keywords the walk understands: those that offer
+// levers or hold subschemas, and those that only constrain values.
+var keywords = map[string]bool{
+	"$ref": true, "enum": true, "const": true, "type": true, "properties": true,
+	"additionalProperties": true, "items": true, "then": true, "else": true,
+	"allOf": true, "oneOf": true, "anyOf": true, "dependentSchemas": true,
+	"$schema": true, "$id": true, "$defs": true, "title": true, "description": true,
+	"if": true, "not": true, "required": true, "dependentRequired": true, "propertyNames": true,
+	"pattern": true, "minLength": true, "minimum": true, "maximum": true,
+	"minItems": true, "uniqueItems": true, "minProperties": true,
+}
+
+func join(path, key string) string {
+	if path == "" {
+		return key
+	}
+	return path + "." + key
+}
+
+// branches are the subschemas that apply at the same path as their parent.
+func branches(s map[string]any) []any {
+	var bs []any
+	for _, kw := range []string{"then", "else"} {
+		if b, ok := s[kw]; ok {
+			bs = append(bs, b)
+		}
+	}
+	for _, kw := range []string{"allOf", "oneOf", "anyOf"} {
+		if list, ok := s[kw].([]any); ok {
+			bs = append(bs, list...)
+		}
+	}
+	if deps, ok := s["dependentSchemas"].(map[string]any); ok {
+		for _, b := range deps {
+			bs = append(bs, b)
+		}
+	}
+	return bs
+}
+
+// view is a subschema that applies to a value, with the path its keys
+// take.
+type view struct {
+	s    map[string]any
+	path string
+}
+
+// views flattens schema into the subschemas that apply at path: itself,
+// its $defs entry at that entry's name, and its branches.
+func (l *levers) views(schema any, path string) []view {
+	s, ok := schema.(map[string]any)
+	if !ok {
+		return nil
+	}
+	for kw := range s {
+		if !keywords[kw] {
+			l.unknown[kw] = true
+		}
+	}
+	vs := []view{{s, path}}
+	if ref, ok := s["$ref"].(string); ok {
+		name := strings.TrimPrefix(ref, "#/$defs/")
+		if d, ok := l.defs[name]; ok {
+			vs = append(vs, l.views(d, name)...)
+		} else {
+			l.unknown["$ref "+ref] = true
+		}
+	}
+	for _, b := range branches(s) {
+		vs = append(vs, l.views(b, path)...)
+	}
+	return vs
+}
+
+// values are the enum and const values a schema allows.
+func values(s map[string]any) []any {
+	vs, _ := s["enum"].([]any)
+	if c, ok := s["const"]; ok {
+		vs = append(vs, c)
+	}
+	return vs
+}
+
+// offer adds every key the schema offers at path.
+func (l *levers) offer(schema any, path string) {
+	for _, vw := range l.views(schema, path) {
+		for _, v := range values(vw.s) {
+			l.offered[valueKey(vw.path, v)] = true
+		}
+		if types, ok := vw.s["type"].([]any); ok {
+			for _, typ := range types {
+				l.offered[typeKey(vw.path, typ)] = true
+			}
+		}
+		props, _ := vw.s["properties"].(map[string]any)
+		for k, sub := range props {
+			if _, ok := sub.(map[string]any); ok {
+				l.offered[join(vw.path, k)] = true
+				l.offer(sub, join(vw.path, k))
+			}
+		}
+		if sub, ok := vw.s["additionalProperties"].(map[string]any); ok {
+			l.offered[join(vw.path, "*")] = true
+			l.offer(sub, join(vw.path, "*"))
+		}
+		l.offer(vw.s["items"], vw.path+"[]")
+	}
+}
+
+// show adds the keys value v exercises under schema at path.
+func (l *levers) show(schema, v any, path string) {
+	for _, vw := range l.views(schema, path) {
+		for _, typ := range jsonTypes(v) {
+			l.shown[typeKey(vw.path, typ)] = true
+		}
+		switch v := v.(type) {
+		case map[string]any:
+			props, _ := vw.s["properties"].(map[string]any)
+			for k, child := range v {
+				if sub, ok := props[k].(map[string]any); ok {
+					l.shown[join(vw.path, k)] = true
+					l.show(sub, child, join(vw.path, k))
+				} else if sub, ok := vw.s["additionalProperties"].(map[string]any); ok {
+					l.shown[join(vw.path, "*")] = true
+					l.show(sub, child, join(vw.path, "*"))
+				}
+			}
+		case []any:
+			for _, item := range v {
+				l.show(vw.s["items"], item, vw.path+"[]")
+			}
+		default:
+			l.shown[valueKey(vw.path, v)] = true
+		}
+	}
+}
+
+func valueKey(path string, v any) string { return fmt.Sprintf("%s=%v", path, v) }
+
+func typeKey(path string, typ any) string { return fmt.Sprintf("%s#%v", path, typ) }
+
+// jsonTypes names the JSON Schema types a decoded YAML value matches.
+func jsonTypes(v any) []string {
+	switch v.(type) {
+	case nil:
+		return []string{"null"}
+	case bool:
+		return []string{"boolean"}
+	case int:
+		return []string{"integer", "number"}
+	case float64:
+		return []string{"number"}
+	case string:
+		return []string{"string"}
+	case []any:
+		return []string{"array"}
+	case map[string]any:
+		return []string{"object"}
+	}
+	return nil
 }
