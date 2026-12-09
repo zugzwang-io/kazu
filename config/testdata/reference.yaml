@@ -40,7 +40,7 @@ scenarios:
       - { edge: checkout -> payments, fault: down, after: 30s, for: 5s }
       # The same kind on the same edge is accepted when the windows can't overlap.
       - { edge: checkout -> payments, fault: latency, delay: 1500ms, direction: request, after: 60s, for: 20s }
-      # - { edge: checkout -> payments, fault: latency, delay: 1s, after: 40s }  # rejected: overlaps the first latency
+      # - { edge: checkout -> payments, fault: latency, delay: 1s, after: 40s, for: 5s }  # rejected: overlaps the first latency
 
   flaky-network:
     faults:
@@ -59,7 +59,7 @@ scenarios:
       - { name: first-crash, service: payments, fault: crash, after_requests: 200, for: 5s }
       # A request-count fault is treated as overlapping every same-kind fault on its target, unless one is sequenced after the other's end.
       - { name: second-crash, service: payments, fault: crash, from: first-crash, after: 30s, for: 5s }
-      # - { service: payments, fault: crash, after: 60s, for: 5s }  # rejected: may overlap first-crash
+      # - { service: payments, fault: crash, after: 60s, for: 5s }  # rejected: may overlap both crashes
       # partition holds bytes both ways and takes no direction; { start: } counts from a fault's start.
       - { edge: payments -> fraud, fault: partition, from: { start: first-crash }, for: 10s }
       # A list waits for the latest of its anchors.

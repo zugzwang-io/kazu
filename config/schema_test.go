@@ -487,20 +487,23 @@ func branches(s map[string]any, path string, v any) []branch {
 	return bs
 }
 
-// condition returns the property an if tests and the values it accepts,
-// or "" when it tests anything else.
+// condition returns the property an if tests and the values it accepts, or
+// "" unless the if is exactly that: one required property whose schema only
+// lists values. An if with more to it could fail where this says it holds,
+// and over-show a lever.
 func condition(ifSchema any) (string, []any) {
 	s, _ := ifSchema.(map[string]any)
 	props, _ := s["properties"].(map[string]any)
-	if len(props) != 1 {
+	required, _ := s["required"].([]any)
+	if len(s) != 2 || len(props) != 1 || len(required) != 1 {
 		return "", nil
 	}
-	for prop, p := range props {
-		if ps, ok := p.(map[string]any); ok && len(values(ps)) > 0 {
-			return prop, values(ps)
-		}
+	prop, _ := required[0].(string)
+	ps, _ := props[prop].(map[string]any)
+	if len(ps) != 1 || len(values(ps)) == 0 {
+		return "", nil
 	}
-	return "", nil
+	return prop, values(ps)
 }
 
 // values are the enum and const values a schema allows.
@@ -603,4 +606,28 @@ func jsonTypes(v any) []string {
 		return []string{"object"}
 	}
 	return nil
+}
+
+// Only a plain property test keys a then by value; anything more is read
+// as an untested if.
+func TestCondition(t *testing.T) {
+	tests := []struct{ name, ifSchema, want string }{
+		{"const", `{"required": ["fault"], "properties": {"fault": {"const": "reset"}}}`, "fault"},
+		{"enum", `{"required": ["fault"], "properties": {"fault": {"enum": ["down", "partition"]}}}`, "fault"},
+		{"not required", `{"properties": {"fault": {"const": "reset"}}}`, ""},
+		{"another keyword", `{"required": ["fault"], "properties": {"fault": {"const": "reset"}}, "minProperties": 3}`, ""},
+		{"another required property", `{"required": ["fault", "rate"], "properties": {"fault": {"const": "reset"}}}`, ""},
+		{"required names another property", `{"required": ["rate"], "properties": {"fault": {"const": "reset"}}}`, ""},
+		{"more than values", `{"required": ["fault"], "properties": {"fault": {"const": "reset", "pattern": "x"}}}`, ""},
+		{"a type", `{"type": "string"}`, ""},
+	}
+	for _, tt := range tests {
+		var s any
+		if err := json.Unmarshal([]byte(tt.ifSchema), &s); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := condition(s); got != tt.want {
+			t.Errorf("%s: condition = %q, want %q", tt.name, got, tt.want)
+		}
+	}
 }
