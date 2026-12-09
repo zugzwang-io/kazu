@@ -25,7 +25,7 @@ On every PR or release candidate, Kazu answers one question: *did this change ma
 
 Package names differing from the command is normal (`awscli` → `aws`, `azure-cli` → `az`, `@angular/cli` → `ng`); people remember the brand and the command.
 
-**Before the open-source launch:** run a USPTO trademark search for "Kazu" (classes 9 and 42) and check `kazu.dev` or a Zugzwang domain at a registrar. Keep the product name out of the run-record schema and the wire protocol, so a rename only touches the surface (and the config filename, which can be migrated by reading both names for a release).
+**Before the open-source launch:** run a USPTO trademark search for "Kazu" (classes 9 and 42) and check `kazu.dev` or a Zugzwang domain at a registrar. Keep the product name out of the run-record schema and out of what the wire protocols carry, so a rename only touches the surface (and the config filename, which can be migrated by reading both names for a release). Protobuf package names may carry it (`kazu.proxy.v1`, `kazu.sdk.v1`): the SDK's stdio JSON carries no package name, because the SDK schema never uses `google.protobuf.Any`, which a lint rule or a test enforces; the proxy's gRPC, where the package is in the call path, is internal to one image version; the coordinator protocol's naming is decided when it is built.
  
 ---
 
@@ -68,7 +68,7 @@ Priya, a backend developer at a 40-person fintech. She owns checkout, uses GitHu
 
 ### 4.1 Components and the trial lifecycle
 
-Four components, each with one job, one entry point and one exit signal. **Everything Kazu runs is an image**, so a runner needs only Docker and the `kazu` binary.
+Four components, each with one job, one entry point and one exit signal. **Everything Kazu runs is an image**, so a runner needs only Docker with the Compose plugin and the `kazu` binary.
 
 | Component | Lives in | Owns | Entry | Exit |
 |---|---|---|---|---|
@@ -87,7 +87,7 @@ Fault triggers count from traffic start, so the time before the first fault is t
 
 **No run tagging.** Every trial is a fresh, sealed system, so all of its data belongs to that trial and checks need no run-id filters.
 
-**Base and head.** One `kazu.yaml` describes both. They differ only in the variables the system file interpolates, usually image tags:
+**Base and head.** One `kazu.yaml` describes both. They differ only in the variables the system file interpolates, usually image tags. Interpolation reads the `--base`/`--head` values and the project's `.env` file only, never the runner's environment, so base and head don't depend on the runner and a run replays:
 
 ```
 kazu run --suite pr --base TAG=main-9c41e2 --head TAG=pr-a1f3c9
@@ -414,6 +414,8 @@ gate:                                 # not in the schema yet (joins with Phase 
 
 **Scenario `env`.** Sets env vars on any service, including `traffic`, for that scenario only. Kazu passes them through untouched and attaches no meaning to them; which knobs a team's code exposes is the team's business.
 
+**Paths.** A relative path in a `kazu.yaml` (`system:`, a `volumes:` source, `ca_cert`) resolves against the directory of that file, not the working directory.
+
 **Compose-style blocks.** `traffic`, a scenario's `traffic` override and the code-checks entry in `checks:` take the compose service keys `image`, `command`, `volumes` and `environment`, with the same meaning, so there is no Kazu-specific way to mount a script.
 
 **Every key is structured.** Faults and checks are plain YAML maps validated by a published JSON schema, which gives editors autocomplete and catches mistakes before a run. There is no free-text mini-language to learn; the only parsed strings are edge names (`a -> b`), durations and percentages.
@@ -455,6 +457,7 @@ A scenario's `faults:` is a list. Each fault is a map:
 - **Relative triggers** ([ADR-0004](docs/adr/0004-relative-fault-triggers.md)). `from:` makes `after` count from another fault in the same scenario: its name for its end, `{ start: name }` for its start, or a list for the latest of several (a join). Without `from`, faults are independent and overlap by their windows. Anchors are *planned* times: every wall-clock fault's start and end resolve when the plan is built, so base and head get the same schedule; an anchor on a request-count fault resolves at run time, through the controller (ADR-0006). Using a fault's end needs that fault to have a `for`; loops are rejected. There are no triggers on system events ("once payments is healthy"): the schedule would then depend on the system, so base and head could get different timelines.
 - **`direction`** ([ADR-0008](docs/adr/0008-network-faults-have-a-direction.md)). `request` is the bytes the caller sends toward the callee, following the edge's `a -> b` arrow; `response` is the bytes the callee sends back. The names follow HTTP's meaning and work the same on a `tcp` edge; on a `service: b` target, `direction` applies to every declared inbound edge of `b`. `latency` adds `delay` once per call, in the one chosen direction: each chunk is due at the later of its read time plus `delay` plus jitter and the previous chunk's due time, so chunks never reorder and a multi-chunk answer is late by about `delay`. The default `response` means the callee acts on time and the answer is late; `request` delivers the request late, so the callee may act after the caller has given up (the caller's FIN follows the delayed bytes, and a server that cancels work when its client disconnects may cancel that request). There is no `both` on `latency` (slowing both streams is `bandwidth`) or on `reset` (it would differ from `request` only on a connection that already had a request in flight when the fault started). The schema rejects `direction` on `partition` (both ways by definition; a one-way hold is `latency` with a long delay), `down` (a state of the connection, and refused has to keep meaning "definitely not processed"), `errors` (never forwards anything) and the process and resource faults (no stream). Response loss has exactly two forms: silent (`latency` past the caller's timeout) and with an error (`reset` with `direction: response`).
 - **A network fault applies to live connections from the moment it starts**, or a pooled keep-alive connection rides through it and the scenario tests nothing. `down` refuses new connections and resets live ones.
+- **How `down` refuses.** While `down` is active, the proxy installs a packet-filter rule in its own network namespace, on the edge's listening ports, that answers new connections with a TCP RST. The caller gets a genuine `ECONNREFUSED` (definitely not processed), and the rule's counter is the exact per-edge refusal count. The proxy resets live connections itself and counts those. It programs the rule from Go over netlink, so its image carries no `nft` binary, and Kazu's compose rewrite gives the proxy container the `NET_ADMIN` capability; the customer's services get no privileges. Chaos Mesh and Pumba inject network faults the same way (iptables with `NET_ADMIN`); Toxiproxy closes its listener and counts nothing ([ADR-0008](docs/adr/0008-network-faults-have-a-direction.md), amendment 7).
 - **`partition` stops reading, in both directions**, and builds no queue of its own. On a live connection it holds the chunk its copy loop was already reading, if any, plus whatever later stages already had (chunks waiting out a `latency` delay, writes queued by `bandwidth`, an `errors` answer not yet written), then stops reading, which leaves the rest in the operating system's TCP buffers: a small amount waits there, a large amount fills them and the sender's writes block, as they do while TCP retransmits across a real split. A connection accepted during the window reads nothing and the callee isn't dialled until the window ends. On heal the proxy forwards what it held and reads again, so everything is delivered late and nothing is lost, which is how a real partition behaves for any split shorter than TCP's give-up time. A caller that gave up during the window still has its request delivered on heal, followed by its FIN, so several same-key retries sent during a partition arrive together: a direct test of the callee's deduplication. Two known differences from a real split: delivery is immediate on heal rather than on TCP's next retransmit, and a new connection completes its handshake before hanging, because connect-time faults need a packet-filter rule in the proxy's network namespace (backlog).
 - **Overlapping faults on one edge** compose through one pipeline per direction: `down` → `partition` (read gate) → `reset` → `errors` → `latency` → `bandwidth` → `partition` (write gate) → write. `down` gates the connection itself, and anything a partition held goes with it. The partition's write gate holds everything the proxy would otherwise write in that direction, bytes already inside `latency` or `bandwidth` and the proxy's own `errors` answers included: nothing crosses a partition. `reset` comes before `errors`, so a request drawn by both is cut, not answered (`ECONNRESET`, so the shop leaves the order `pending`); a `response` reset cuts before anything in the response direction is written, the proxy's own answers included. `errors` answers a drawn request itself and never forwards it; its answer enters the response direction at the `latency` stage, so `latency` (`response`) plus `errors` gives a slow error, which is how a struggling dependency usually fails. A per-scenario override of the stage order is in the post-v1 backlog.
 - **Two faults of the same kind on the same target are rejected when the config loads, unless they provably can't overlap.** For network and HTTP/gRPC faults the target is an edge (`service: b` counts as each of `b`'s inbound edges), the same kind in different directions included (or `bandwidth` with `request` plus `bandwidth` with `response` would be a second way to write `both`); for process and resource faults (`crash`, `pause`, `cpu`, `memory`, `disk_full`) it is the service. Two latencies or two error rates have no single obvious meaning, so the user picks one or sequences them. Two faults whose windows both resolve to planned wall-clock times are compared as half-open intervals; a fault with no `for` runs until traffic exits. A fault that depends on a request count, directly or through `from:`, is treated as running forever, so it overlaps, unless one fault is sequenced after the other's end through `from:` (chains and joins count; a link through `{ start: X }` counts only if X is itself sequenced after the first fault's end). A `crash` with `for` is down for that long, then restarted; its window covers Kazu's own action, not the service's recovery.
@@ -586,9 +589,9 @@ There are no checks during the fault window (no `@during`): every failure the sh
 
 **SDK images.** Kazu publishes one image per SDK language with the SDK preinstalled (`kazu-python`, `kazu-node`, `kazu-go`). The customer's files are mounted in with `volumes:`, so the simple case needs no build; checks that need extra libraries use an image built `FROM` Kazu's.
 
-**How SDKs stay thin:** Kazu starts the checks container with stdin and stdout attached and speaks JSON-RPC over them.
+**How SDKs stay thin:** Kazu starts the checks container with stdin and stdout attached and exchanges newline-delimited messages over them, each one Protobuf JSON in a `oneof` envelope.
 - Host → worker: `initialize`, `list` (names and timings), `check {name}`.
-- Worker → host: `result {pass, message}`.
+- Worker → host: `result`: pass, fail or error, with a message. An error is a check error, not a failure (§4.6).
 - Worker → host callbacks: `sql`, `http`, `metrics` (PromQL), `log`. **Kazu does the real work**, using `connections:` and its own metric store, so the checks container needs no database drivers, no HTTP clients, no credentials and no access to the system's network.
 - **One Protobuf schema is the source of truth for the protocol.** `buf generate` produces the message types for every SDK language; messages travel as Protobuf's standard JSON encoding. Only the decorators and the stdio loop are hand-written per language, roughly 200–400 lines per SDK.
 - Check files are found by extension in the mounted folders.
@@ -599,7 +602,7 @@ There are no checks during the fault window (no `@during`): every failure the sh
 kazu init [--ci github|gitlab|circleci|buildkite|jenkins]   # drafts kazu.yaml and load/traffic.js (k6); one-time, reviewed by a human
 kazu doctor                      # per declared edge: which faults apply; undeclared callers; unsealed services;
                                  # which services sent telemetry; whether user-facing edges exist
-kazu run [scenario] [--suite pr] --base VAR=value... --head VAR=value... [--seed N]
+kazu run [scenario] [--suite pr] [-f path] --base VAR=value... --head VAR=value... [--seed N]
          [--shard i/N] [--coordinator addr] [--hosted]
          [--junit path] [--markdown path] [--json path] [--otlp endpoint] [--s3 bucket/prefix] [--webhook url] [--cloud]
 kazu merge <results...>          # combine shard results into one verdict
@@ -609,6 +612,8 @@ kazu replay <run-id> [--trial N]     # run-id: the handle printed by every run, 
 kazu diff <run-a> <run-b>
 kazu explain <run-id>
 ```
+
+`-f` selects the config file; the default is `./kazu.yaml`. `kazu run` exits 0 when the run passes, 1 when a blocking scenario failed, and 2 on a config error, a planner rejection or a run error.
 
 Runners and output sinks are flags, not config: the CI templates written by `kazu init --ci` set them (shards from the CI's native parallelism, JUnit and Markdown to the CI's report locations). `--otlp` exports Kazu's own results and the trial's collected metrics to the customer's observability stack after the run; it is separate from the receiver that collects the system's telemetry during a trial.
 
@@ -686,7 +691,7 @@ PR comment: same content, condensed, with a pass/fail status check. Every other 
 | Checks: one-liners in `kazu.yaml`, and optionally files for a Kazu SDK image | SDK images, the check host and its `sql`/`http`/`metrics` callbacks |
 | Optionally, OpenTelemetry metrics over OTLP (the standard SDK env var, or a collector service Kazu can alias) | An OTLP receiver and per-trial metric store with PromQL |
 | Images for base and head, selected by variables the system file interpolates | Base-vs-head comparison, verdict, reports |
-| A container engine (Docker Engine, Podman, OrbStack, Colima, or Docker Desktop under their own licence) | — |
+| A container engine with the Docker Compose plugin (Docker Engine, Podman, OrbStack, Colima, or Docker Desktop under their own licence) | — |
 
 This is Antithesis's packaging contract, so a system already packaged for Antithesis needs only a `kazu.yaml` (its client container can serve as the traffic image). Kazu never holds customer secrets beyond the references it resolves at run time, needs no access to private services, and doesn't know the data model.
 
@@ -705,7 +710,7 @@ Systems that are not containerized, or that depend on externally managed state (
 │ ├─ Controller ────── pushes fault programs to proxies; process faults via Docker API / kubelet;          │
 │ │                    event log; landed check                                                            │
 │ ├─ Telemetry ─────── OTLP receiver + proxy counters → in-memory metric store per trial; PromQL engine   │
-│ ├─ Check host ────── default checks; checks container over stdio JSON-RPC; sql/http/metrics callbacks  │
+│ ├─ Check host ────── default checks; checks container over stdio JSON; sql/http/metrics callbacks      │
 │ ├─ Verdict engine ── per-scenario statistical base-vs-head comparison with per-run noise estimates;     │
 │ │                    underpowered results                                                               │
 │ └─ Output sinks ──── stdout, JUnit, Markdown, JSON run record, OTLP, S3, webhook, cloud                  │
@@ -771,7 +776,7 @@ Other limits: the system under test must fit on one runner (bigger systems: stub
 | Part | Choice |
 |---|---|
 | Binary (CLI, proxy, worker, coordinator) | Go, single static binary. compose-go (the library Docker Compose uses), Docker Engine API client, client-go for Kubernetes, grpc-go |
-| Container engine | Docker Engine API only, so Docker Engine, Podman, OrbStack and Colima all work. Kazu needs no Docker licence. Container events and logs feed the default crash, exit and language checks |
+| Container engine | The compose driver loads and interpolates the system with compose-go, rewrites it in memory, writes one resolved compose file and runs it with the `docker compose` CLI, so a runner needs Docker with the Compose plugin (the minimum version is set when the driver is built). Docker Engine, Podman, OrbStack and Colima all work, and Kazu needs no Docker licence. Container events and logs, read through the Engine API, feed the default crash, exit and language checks |
 | SDK images | `kazu-python`, `kazu-node`, `kazu-go` on GHCR, built and released with the binary; the check host talks to them over the container's stdin/stdout |
 | Kubernetes target | Single-node K3s run as a container on the runner (the `rancher/k3s` image), same cluster shape Antithesis uses |
 | Telemetry | OTLP receiver (gRPC and HTTP) on the OpenTelemetry Collector's `pdata` packages; OTLP metrics converted to Prometheus naming; Prometheus's own Go `promql` engine and in-memory TSDB per trial, so queries are standard PromQL |
@@ -787,12 +792,12 @@ Other limits: the system under test must fit on one runner (bigger systems: stub
 
 ### 6.6 Routing and the landed check
 
-**One routing mechanism: a hosts-file alias per caller.** For each declared edge `a -> b`, Kazu starts one proxy that forwards to the real `b`, and adds a hosts-file entry to **`a`'s spec only**, mapping `b`'s name to that proxy:
+**One routing mechanism: a hosts-file alias per caller.** For each declared edge `a -> b`, Kazu starts one proxy that forwards to the real `b`, and adds a hosts-file entry to **`a`'s spec only**, mapping `b`'s name to that proxy. The proxy listens on every port `b` declares (its image's `EXPOSE`, compose `expose`, and the container side of `ports`) and forwards each to the same port on `b`; a callee that declares none is a config error naming the edge. There is no per-edge `port:` key until a real case needs one.
 - compose: `extra_hosts:` on service `a`
 - Kubernetes: `hostAliases:` on `a`'s pod spec, covering the short name and the cluster forms (`b.<namespace>`, `b.<namespace>.svc.cluster.local`)
   Every standard resolver (glibc, musl, Go, the JVM, Node's default `dns.lookup`, .NET, Rust) reads the hosts file before DNS, so this works in any language, wherever the address is configured (env var, config file baked into the image, default in code), as long as it is a name.
 
-It is not guaranteed: a few client libraries do their own DNS and skip the hosts file (Node's `dns.resolve`, gRPC's C-core resolver in some versions, SRV lookups), and hard-coded IPs bypass names entirely. The landed check turns each of these into a clear *not exercised* error rather than a false pass, and the docs list known cases with their fixes (for example `GRPC_DNS_RESOLVER=native`). Only the caller's spec changes, so faults are per-edge by construction. No custom DNS server, no discovery, no privileges.
+It is not guaranteed: a few client libraries do their own DNS and skip the hosts file (Node's `dns.resolve`, gRPC's C-core resolver in some versions, SRV lookups), and hard-coded IPs bypass names entirely. The landed check turns each of these into a clear *not exercised* error rather than a false pass, and the docs list known cases with their fixes (for example `GRPC_DNS_RESOLVER=native`). Only the caller's spec changes, so faults are per-edge by construction. No custom DNS server, no discovery, and no privileges for the customer's services; the one capability Kazu adds is `NET_ADMIN` on its own proxy containers, for `down`'s refusals (§4.5).
 
 Servers that hand out their own addresses after the first connection (Kafka brokers, Redis Cluster, MongoDB replica sets) work, with the clients tested, once configured to advertise their service names. A server that can only hand out IPs (multi-node Cassandra) sends later connections around the proxy even though the first went through it. The landed check as described below can't see that, because the fault did apply to the first connection. This is an open gap ([spike](docs/spikes/advertised-addresses/)).
 
@@ -886,7 +891,7 @@ Traces come later: the same receiver can accept spans, enabling checks like "eac
 
 The target system for every step is `examples/shop` in the public repo (spec: `examples/shop/SPEC.md`). Each step lands the shop features and ground-truth rows it needs.
 
-1. **Walking skeleton:** network proxy (`latency`, `down` that cuts live connections) with traffic counters, compose driver with per-caller `extra_hosts` aliases, declared edges, landed check, the fixed lifecycle with traffic and checks images, the k6 template, `--base`/`--head` variables, `@after` via the Python SDK image, terminal verdict and a minimal `--json` result, config validation against the JSON schema. Target: shop's checkout → payments → postgres, including the IP trap. **The e2e gate starts here** (below), with rows V0, S1–S3 and S14.
+1. **Walking skeleton:** network proxy (`latency`, `down` that cuts live connections) with traffic counters, compose driver with per-caller `extra_hosts` aliases, declared edges, landed check, the fixed lifecycle with traffic and checks images, the k6 template, `--base`/`--head` variables, `@after` via the Python SDK image, terminal verdict and a minimal `--json` result (provisional, and unstable until step 2's run record replaces it; the result names are fixed as strings now), config validation against the JSON schema. Target: shop's checkout → payments → postgres, including the `PAYMENTS_BY_IP` trap. **The e2e gate starts here** (below), with rows V0, S1–S3 and S14.
 2. **Trustworthy:** seeds, HTTP/gRPC proxy with request-count triggers and per-edge latency/error metrics, default setup and correctness checks (ready, crashes, exits, traffic exit code) from container events, `@eventually`, run records, `kazu replay`.
 3. **Gate + open-source launch:** trial pairs, statistical verdict with per-run noise estimates, `no_regression`, regression defaults and underpowered results, static shards + `merge`, GitHub Action, JUnit/Markdown/JSON outputs, PR comment; the e2e gate switches to the GitHub Action, exactly as customers use it.
 4. **Easy and everywhere:** K3s driver (rendered manifests, `hostAliases`, crash in place; moved to v1.1 by ADR-0003), OTLP receiver with PromQL `metric:` checks and the no-data check, opt-in language checks, `init`, `doctor`, process faults (built earlier, in PLAN.md's Phase 4), one-line checks (the `sql` one from step 1), TypeScript + Go SDK images, CI templates beyond GitHub, OTLP/S3/webhook sinks.
@@ -966,7 +971,7 @@ Pre-repo log, frozen as of 2026-10-14. New decisions are recorded as ADRs in `do
 | Secrets by reference only (`${env:...}`, files) | Kazu never stores secrets; CI secret stores already exist |
 | Fault layers: network → HTTP/gRPC → process, kernel last | Application teams break on dependencies and crashes, not packet reordering |
 | Four components with one job each (system, traffic, checks, `kazu.yaml`) and a fixed, hook-free trial lifecycle | Sharp entry and exit points; setup lives in the system, cleanup is deleting it, load never judges, checks never send load |
-| Everything Kazu runs is an image: system, traffic and checks; SDK images provided | The runner needs only Docker; checks are hermetic like everything else; files can be mounted so the simple case needs no build |
+| Everything Kazu runs is an image: system, traffic and checks; SDK images provided | The runner needs only Docker; checks are hermetic like everything else; files can be mounted so the simple case needs no build. *Amended 2026-12-09: Docker with the Compose plugin (§6.5)* |
 | Traffic and checks pinned by digest once per run and taken from head | Only the system differs between base and head, so a changed load script or check can't look like a regression. *Extended by ADR-0010: system images are pinned too, for replay* |
 | Base and head selected by variables the system file interpolates (`--base TAG=...`, `--head TAG=...`) | One config describes both; works with any image-tagging scheme; the shop's bug flags use the same mechanism |
 | Two check timings, `@after` and `@eventually`; no `@during`, no executable-check tier | YAGNI: every modelled failure is visible after traffic exits; SDK images and one-line checks cover every language |
@@ -989,7 +994,7 @@ Pre-repo log, frozen as of 2026-10-14. New decisions are recorded as ADRs in `do
 | SDK exposes a module-level `run` (`from kazu_sdk import after, eventually, run`) | Reads naturally and needs no argument plumbing |
 | Per-scenario `env` on any service, passed through untouched | Which knobs a team's code exposes is their business, not Kazu's |
 | No run tagging | Every trial is a fresh, sealed system, so all its data belongs to that trial |
-| Invariants via stdio JSON-RPC with host callbacks | Every language with minimal per-language code |
+| Invariants via stdio JSON-RPC with host callbacks | Every language with minimal per-language code. *Amended 2026-12-09: newline-delimited Protobuf JSON in a `oneof` envelope, not JSON-RPC (§4.6)* |
 | Any machine running `kazu worker` is a runner | GitHub is one case; no CI lock-in |
 | Smart parallelism free | Withholding features that run on the customer's own compute feels artificial |
 | No licence threshold on the runtime | Solo open-core evidence (Sidekiq) favours paid features over licence enforcement; relicensing backlash is real |
@@ -998,7 +1003,7 @@ Pre-repo log, frozen as of 2026-10-14. New decisions are recorded as ADRs in `do
 | Go for the binary, not Rust | Learnable in weeks rather than months for a newcomer to both; compose-go and the official Docker/Kubernetes clients address the top adoption risk; Rust's speed edge cancels out because base and head pay the same proxy overhead. *Assumption replaced by a per-run measurement: ADR-0012* |
 | Go for the control plane, not Kotlin (Spring or Ktor) | Shares trial-pair leasing, run records and plan hashes with the binary instead of reimplementing them; one toolchain for a solo builder. Spring rejected outright (annotation/DI magic, enterprise strengths we buy from WorkOS). *Plan hashes dropped by ADR-0010* |
 | One Protobuf schema for every protocol | Types generated for every SDK language and for Go/TypeScript clients; no hand-maintained duplicate types |
-| Docker Engine API, not Docker Desktop | Engine, CLI and Compose are Apache 2.0; Desktop's paid terms are the customer's concern, and the API also covers Podman, OrbStack and Colima |
+| Docker Engine API, not Docker Desktop | Engine, CLI and Compose are Apache 2.0; Desktop's paid terms are the customer's concern, and the API also covers Podman, OrbStack and Colima. *Amended 2026-12-09: the system runs through the `docker compose` CLI, still with no Desktop licence (§6.5)* |
 | No `cargo install` for the CLI | crates.io builds from source and the CLI is a Go binary; Rust users install via brew or the script. Names are still claimed |
 | Server-rendered UI first (templ + htmx); React later | YAGNI: no UI before step 6, and the first pages are simple. Splitting front end and back end doesn't improve E2E testing and doubles toolchains for one person. The Connect API exists for the CLI anyway, so moving to React later rewrites pages, not the backend |
 | Control plane in a separate private repo (e.g. `zugzwang-io/kazu-cloud`), not an `ee/` directory in the public repo | A public repo can't hold closed code. The control plane imports the shared packages (leasing, run records, plan hashes) from `github.com/zugzwang-io/kazu` as a normal Go module, so those must live outside `internal/`. Keeps the public repo all-Apache and easy to explain at launch; a private repo can be opened later, but published code can't be taken back. *Plan hashes dropped by ADR-0010* |
