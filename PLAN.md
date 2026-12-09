@@ -57,7 +57,7 @@ Merged 2026-10-16; ADR-0002 and ADR-0004 accepted. Held until this plan's fronte
 
 Done when `kazu run` drives the shop's `checkout → payments → postgres` through one scenario, base and head, and rows V0, S1–S3 and S14 gate Kazu's own PRs. S14 expects REGRESSED, so the gate catches a Kazu that passes everything, not only one that fails everything.
 
-Order (2026-10-16 foundations review): the networking spike first, then the thinnest slice that gates the rows: proxy forwarder and `down`, gRPC control, driver, controller with the landed check, the one-line `sql` check run by the host, verdict and `--json`. `latency`, the checks SDK and `@after` follow. The shop fixes below are independent and go first, because they change how the shop behaves under the faults the slice injects.
+Order (2026-10-16 foundations review, updated 2026-12-09): the networking spike first, then the thinnest slice that gates the rows: the proxy (forwarder, fault program, `latency`, `down`, control service), the in-network helper, the image, the driver, the controller with the landed check, and the one-line `sql` check run by the host (checks 1/4). Verdict, cli, the shop config and the e2e gate stack directly on checks 1/4, in that order; checks 2/4–4/4 (the SDK and `@after`) follow, stacked on the gate. The shop fixes below are independent and go first, because they change how the shop behaves under the faults the slice injects; so are the `NO_RECONNECT` flag and the `PAYMENTS_BY_IP` trap, which the shop config needs.
 
 Networking (derisk first):
 
@@ -72,19 +72,21 @@ Proxy (`kazu proxy`, one container per declared edge; tests run against an in-pr
 - [x] #60 config: fault direction (latency, reset, bandwidth), blackhole renamed partition, timeout removed, same-kind overlap rejected
 - [x] #63 design: ADR-0008 folded into DESIGN.md, PLAN.md and SPEC.md
 - [x] #64 ADR-0012 (accepted 2026-11-27): Kazu builds its own proxy (Envoy, nginx and a Toxiproxy fork considered); every run measures the proxy's own forwarding overhead and accept lag, shows proxy forwarding p99 per scenario for base and head and stores both measures with the proxy counters, with no effect on any result; gating is deferred to a later ADR
-- [ ] proxy 2/5: `latency` fault — delay plus jitter per chunk in the fault's `direction` (default `response`), seeded; error answers the proxy writes later pass through it; forwarding-overhead and accept-lag timing built into the forwarding path from here (ADR-0012), its cost read from the bench job
-- [ ] proxy 3/5: `down` fault — refuses new connections (ECONNREFUSED, never accept-then-close) and resets live ones for its window, so pooled connections don't ride through; echo-server tests assert both errnos, because the shop maps refused to `failed` and reset to `pending`; asserts that `direction` is rejected and that `down` wins over every other fault
-- [ ] proxy 4/5: fault program — `after`/`for` on a clock the controller starts; the per-direction pipeline with the partition's read and write gates and the stage order; applied-fault counters with a direction label for the landed check; each stage that delays a chunk on purpose reports when it meant to release it, so forwarding overhead is measured through the pipeline (ADR-0012)
-- [ ] proxy 5/5: `kazu.proxy.v1` Protobuf + gRPC control service (load program, start clock, read counters and the two overhead measures, ADR-0012); `buf` set up for the repo (the checks protocol reuses it later)
-- [ ] image: Dockerfile for the `kazu` image; the driver runs proxies from the image matching its own version (GHCR publishing is Phase 5)
+- [ ] proxy 2/5: fault program — `after`/`for` on a clock the controller starts; the per-direction pipeline with only the stages Phase 3 builds, `down` then `latency`, in the fixed order (`partition`'s read and write gates come with `partition`); applied-fault counters with a direction label for the landed check; forwarding-overhead and accept-lag timing built into the forwarding path from here, each stage that delays a chunk on purpose reporting when it meant to release it so overhead is measured through the pipeline, its cost read from the bench job (ADR-0012)
+- [ ] proxy 3/5: `latency` fault — in the fault's `direction` (default `response`), each chunk's delay uniform in `delay ± jitter`, clamped at 0, seeded per (run seed, edge, connection number, direction); reproducible in distribution only, because chunking depends on timing; error answers the proxy writes later pass through it
+- [ ] proxy 4/5: `down` fault — while it is active, a packet-filter rule in the proxy's network namespace answers new connections on the edge's ports with a TCP RST (ECONNREFUSED, never accept-then-close), and its counter is the exact refusal count; the proxy resets live connections itself and counts them, so pooled connections don't ride through; the rule is programmed from Go over netlink (no `nft` binary in the image). First, a test proves that the rule yields ECONNREFUSED, that its counter increments once per attempt, and that it works on Colima and a GitHub-hosted runner; if any of that fails, the decision goes back to the maintainer, with no fallback to counting resets only (ADR-0008, amendment 7). Echo-server tests assert both errnos, because the shop maps refused to `failed` and reset to `pending`; asserts that `direction` is rejected and that `down` wins over every other fault
+- [ ] proxy 5/5: `kazu.proxy.v1` Protobuf + gRPC control service (load program, start clock, end of traffic, read counters and the two overhead measures, ADR-0012); faults with no `for` stop at end of traffic and counters are snapshotted there; `buf` set up for the repo (the checks protocol reuses it later)
+- [ ] helper: `kazu helper`, ADR-0005's in-network container — proxy control and the check host's `sql` from inside the trial network, over one `docker compose exec -T` session in proto-JSON lines, its messages in the same Protobuf schema; the controller and checks 1/4 depend on it
+- [ ] image: Dockerfile for the `kazu` image (proxy and helper); the driver runs `ghcr.io/zugzwang-io/kazu:<its version>`, local builds are tagged the same and never pulled when present, and `KAZU_IMAGE` overrides it (development, the e2e gate); GHCR publishing is Phase 5
 
 Driver (compose):
 
-- [ ] driver 1/4: load the system with compose-go — services, healthchecks, one-shot jobs (`service_completed_successfully`), `--base`/`--head` variable interpolation
-- [ ] driver 2/4: project rewrite — a proxy service per declared edge, `extra_hosts` on the caller only, a project name per trial; the trial network, static proxy IPs, port removal, subnet retry and the helper as ADR-0005's Consequences list
-- [ ] driver 3/4: lifecycle — up, ready (every healthcheck passing, every one-shot exited 0, with a timeout that is an error), start traffic with `KAZU_SEED` and the scenario's `env`, wait for exit, stopping a trial still running after 30 min (*not exercised*, [ADR-0006](docs/adr/0006-traffic-decides-its-length.md)), save the logs of every Kazu container (proxies, helper) before delete
-- [ ] driver 4/4: trial plan — scenarios × {base, head}; rejects any config field the runtime doesn't implement yet, naming it ([ADR-0007](docs/adr/0007-the-planner-rejects-what-it-cant-run.md))
-- [ ] controller: pushes programs to proxies, starts their clocks at traffic start, collects counters; the landed check turns a fault that never applied into **not exercised** with its reason
+- [ ] driver 1/4: load the system with compose-go — services, healthchecks, one-shot jobs (`service_completed_successfully`); interpolation from `--base`/`--head` and the project's `.env` only, never the runner's environment; the minimum `docker compose` version, checked
+- [ ] driver 2/4: project rewrite in memory, written out as one resolved compose file — a proxy service per declared edge, listening on every port the callee declares (image `EXPOSE`, compose `expose`, `ports` targets; a callee with none is a config error naming the edge), with `NET_ADMIN` on the proxy containers only; `extra_hosts` on the caller only; a project name per trial; the trial network, static proxy IPs, port removal, subnet retry and the helper as ADR-0005's Consequences list; custom networks, `ipv4_address` and `network_mode` rejected with a positioned error, as ADR-0007 rejects config
+- [ ] templates: `templates/k6/traffic.js` (DESIGN §4.3) and the shop's `load/traffic.js` edited from it
+- [ ] driver 3/4: lifecycle through the `docker compose` CLI — up, ready (every healthcheck passing, every one-shot exited 0) within a fixed 5 min, past which the run errors naming the side and service (exit 2); start traffic with `KAZU_SEED` and the scenario's `env`, wait for exit, stopping a trial still running after 30 min (*not exercised*, [ADR-0006](docs/adr/0006-traffic-decides-its-length.md)); traffic's exit code recorded, not judged until Phase 4's default checks; the logs of every Kazu container (proxies, helper) saved under `.kazu/runs/<timestamp>/` before delete (Phase 4's run record swaps the timestamp for the run id)
+- [ ] driver 4/4: trial plan — scenarios × {base, head}; accepts `http` and `grpc` edges, whose bytes the Phase 3 proxy forwards; rejects, naming it, every config field the runtime doesn't implement yet ([ADR-0007](docs/adr/0007-the-planner-rejects-what-it-cant-run.md)): the faults `partition`, `reset`, `bandwidth`, `errors`, `crash`, `pause`, `cpu`, `memory` and `disk_full`; `after_requests`; `from`; faults on a `service:`; a scenario's `traffic:` override; `not_exercised: warn` on a scenario or a check; an edge's `tls`; `system: { manifests }`; the `http`, `recovers`, `no_regression`, `slo` and `metric` checks; `requires: requests`. A test per rejected feature that needs request parsing (`errors`, `after_requests`, `requires: requests`); each later bullet deletes its own entry
+- [ ] controller: pushes programs to proxies through the helper, starts their clocks at traffic start, calls end of traffic when traffic exits, collects counters; the landed check turns a fault that never applied into **not exercised** with its reason
 
 Checks:
 
@@ -92,34 +94,35 @@ Checks:
 - [x] #57 ADR-0011 (accepted 2026-11-10): every check declares `requires:` (eligibility) apart from its decision; an ineligible check is *not exercised*; supersedes ADR-0009's `sometimes`
 - [x] #62 design: ADR-0011 folded into DESIGN.md (§2, §4.4, §4.6, §4.8, §6.6, §6.7)
 - [x] #65 config: `requires:` (sql, requests) and per-check `not_exercised` in the schema and Config
-- [ ] checks 1/4: `sql:` one-line check run by the host through `connections:` (no SDK): passes when the query returns no rows; reads only the first few rows, under a statement timeout. On the slice; until the proxy counts requests, the planner rejects `requires: requests`
-- [ ] checks 2/4: `kazu.sdk.v1` Protobuf — `initialize`, `list`, `check`, `result` and the `sql` callback, which caps the rows it returns and fails loudly past the cap; JSON over stdio
-- [ ] checks 3/4: Python `kazu_sdk` (`after`, `run.sql`, `run.sql_value`) and the `kazu-python` image; check files found by extension in mounted folders
-- [ ] checks 4/4: check host — runs the checks container per trial over stdio, answers `sql` through the same connection path; a check that errors on base is **incompatible with base** and judged on head: it passes, so labelled, if head passed it, and fails otherwise (ADR-0013)
+- [ ] checks 1/4: runtime only (its schema half merged in #65): `sql:` one-line check run by the host through `connections:` and the helper (no SDK): passes when the query returns no rows; reads only the first few rows, under a statement timeout; `requires: sql` conditions evaluated once per trial, after the checks finish. On the slice; until the proxy counts requests, the planner rejects `requires: requests`
+- [ ] checks 2/4 (stacked on the e2e gate): `kazu.sdk.v1` Protobuf — newline-delimited proto-JSON over stdio in a `oneof` envelope; `initialize` (with the mount targets the check files are under), `list`, `check`, `result` (pass, fail or error) and the `sql` callback, whose rows carry each column's Postgres type, wide values (bigint, numeric) as strings, capped at a named constant of 1,000 rows: past it the call fails loudly ("aggregate in SQL") and the check reports check error, never a silent truncation; a `buf lint` rule or a test keeps `google.protobuf.Any` out of the schema
+- [ ] checks 3/4: Python `kazu_sdk` (`after`, `run.sql`, `run.sql_value`) and the `kazu-python` image; check files found by extension under the mount targets `initialize` sends; values converted to native types (bigint → `int`, numeric → `Decimal`, timestamps → `datetime`, NULL → `None`), so `run.sql_value("select count(*) …") == 0` works, with tests pinning the mapping, a `count(*)` case and a bigint above 2^53 included
+- [ ] checks 4/4: check host — runs the checks container per trial over stdio, answers `sql` through the same connection path; a check that errors on base is **incompatible with base** and judged on head: it passes, so labelled, if head passed it, and fails otherwise (ADR-0013); row V0's config gains one `@after` check and the e2e gate builds the `kazu-python` image, so the gate runs the SDK
 
 Verdict and CLI:
 
 - [x] #66 ADR-0013 (accepted 2026-11-27): a check passes only if head is verifiably no worse than base (head passed every trial, base failed every trial, or a relative comparison within tolerance); a scenario passes only if it ran and every check passed; an unknown is resolved against head; applies from the one-pair verdict; underpowered fails by default, with a scenario `underpowered: warn` override; `flaky` and `gate.flaky` are removed; a scenario `blocking: false` waiver; amends ADR-0011's verdict rules and roll-up
 - [x] #69 design: ADR-0012 and ADR-0013 folded into DESIGN.md, PLAN.md and SPEC.md; ADR-0011 carries the amendment note
-- [ ] verdict: per scenario, a check that passes on base and fails on head is REGRESSED, a violation on both is a pass; under ADR-0013's rule a check eligible on head only passes if head passed it and is *new check failing* otherwise, a check error is unverifiable for its side, and a pair Kazu failed to run is *trial incomplete*; terminal output (§4.8 layout, with pass, REGRESSED, not exercised, new check failing, check error, incompatible with base and trial incomplete only; proxy forwarding p99 for base and head on every scenario line, with the `▲` marker, changing no result); `--json` result with per-edge proxy counters, the two overhead measures and a defined result for a config error (S2 and S3 assert on them)
-- [ ] cli: `kazu run [scenario] [--suite] --base --head [--seed] [--json]` wired through config → plan → driver → controller → checks → verdict; one shop trial end to end
+- [x] #70 design: Phase 3 readiness decisions folded into DESIGN.md, SPEC.md and ADR-0008
+- [ ] verdict (stacked on checks 1/4): per scenario, a check that passes on base and fails on head is REGRESSED, a violation on both is a pass; under ADR-0013's rule a check eligible on head only passes if head passed it and is *new check failing* otherwise, a check error is unverifiable for its side, and a pair Kazu failed to run is *trial incomplete*; terminal output (§4.8 layout, with pass, REGRESSED, not exercised, new check failing, check error, incompatible with base and trial incomplete only; proxy forwarding p99 for base and head on every scenario line, with the `▲` marker, changing no result); `--json path` writes a provisional minimal result, declared unstable until Phase 4's run record, with ADR-0013's result names fixed as strings: per-edge proxy counters, the two overhead measures and a defined result for a config error (S2 and S3 assert on them)
+- [ ] cli: `kazu run [scenario] [--suite] [-f path] --base --head [--seed] [--json path]` wired through config → plan → driver → controller → checks → verdict; `-f` selects the config (default `./kazu.yaml`) and relative paths in it resolve against its own directory, with a test that runs from a different working directory; `--seed` defaults to a random seed, printed; exits 0 when the run passes, 1 when a blocking scenario failed, 2 on a config, planner or run error; one shop trial end to end
 
 Shop and the e2e gate:
 
-- [ ] templates: `templates/k6/traffic.js` (DESIGN §4.3) and the shop's `load/traffic.js` edited from it
 - [x] #33 shop: post-charge writes get a deadline (payments' charge row, checkout's order resolve): a detached context keeps no deadline, so a database that stops answering hangs them, fills payments' in-flight limit and turns into mass `failed` orders
 - [x] #34 shop: a test for a connection reset mid-request (→ `pending`); it found net/http silently resending a reset request, which could mark a charged order `failed` (fixed)
 - [x] #35 shop: integration tests open one pool per service with production settings and `search_path`, not one shared pool
 - [x] #36 shop: hygiene — `attemptResult`'s zero value is not `paid`; `svc.EnvInt` rejects values below 1; attempt errors are logged; shared `/healthz` and DB setup in `internal/svc`
-- [ ] shop: step-1 `kazu.yaml` with a liveness check (some order got paid, so zero-row checks can't pass on no traffic), `safety/` configs for S1–S3 and S14, `expectations.yaml` with V0, S1–S3 and S14
-- [ ] shop: `SHOP_TRAP_PAYMENTS_BY_IP`, with the plain Go test showing the alias is bypassed
-- [ ] e2e gate: workflow that builds the binary and SDK image and runs the shop as a customer would; a Go asserter (not Kazu) compares each row's JSON to `expectations.yaml` and requires nonzero user-facing edge counters on V0 and S2; rows V0, S1–S3 and S14 become required checks
+- [ ] shop: `SHOP_BUG_NO_RECONNECT` — payments never redials its database after its connections drop; a test showing the shop's suite still passes with the flag on, and the bug proof (a database restarted mid-test leaves later orders unpaid)
+- [ ] shop: `SHOP_TRAP_PAYMENTS_BY_IP` — with the trap on, checkout resolves `payments` by querying Docker's DNS server (127.0.0.11) directly, so the hosts-file alias never applies and it gets payments' real address on whatever subnet the trial has (a static IP would need a pinned subnet, which collides across parallel trials); compose only; the plain Go test runs against a fake DNS server, with a hosts entry pointing elsewhere, and asserts the DNS answer wins
+- [ ] shop: step-1 `kazu.yaml`, whose zero-row checks carry a `requires:` that some order got paid ([ADR-0011](docs/adr/0011-checks-declare-what-makes-them-eligible.md)), with SPEC's liveness-check paragraph to match; `safety/<row>.yaml` for S1–S3 and S14 (S14's `sql` check pinned and proven: it passes on base and fails on head); `expectations.yaml` with V0, S1–S3 and S14
+- [ ] e2e gate: workflow that builds the binary and the `kazu` image (through `KAZU_IMAGE`) and runs the shop as a customer would; a Go asserter (not Kazu) compares each row's JSON to `expectations.yaml` and requires nonzero user-facing edge counters on V0 and S2. Making rows V0, S1–S3 and S14 required checks is a branch-ruleset change the maintainer makes himself
 
 ## Phase 4 — Trustworthy (DESIGN §8 step 2)
 
 Done when a verdict can be reproduced from its record (`kazu replay`) and the default setup and correctness checks come from container events.
 
-- [ ] seeds: `--seed`, printed and recorded; the `(seed, edge, request number)` PRNG helper every probabilistic fault uses
+- [ ] seeds: the seed recorded in the run record; the `(seed, edge, request number)` PRNG helper every probabilistic fault uses
 - [ ] proxy: HTTP mode — request/response framing, per-request latency histogram, status classes, request counter per edge; its own timing points for the two overhead measures, and how a request's wait for a pooled upstream connection is counted (ADR-0012)
 - [ ] proxy: `after_requests` triggers on `http` edges, with the runtime guard that mirrors config 5/5
 - [ ] proxy: `errors` (rate, code) fault on HTTP edges
@@ -138,7 +141,7 @@ Done when a verdict can be reproduced from its record (`kazu replay`) and the de
 - [ ] shop: full `kazu.yaml` and `checks/shop.py`; scenarios Kazu can't run yet marked skipped in `expectations.yaml`
 - [ ] shop: CI runs the test suite once per bug flag (ground rule 1 enforced mechanically)
 - [ ] shop: redesign or replace `RETRY_NEW_KEY` (disqualified as drafted); row V1 recorded
-- [ ] shop: redesign or replace `TIMEOUT_AS_FAILURE` (disqualified as drafted); row V2 recorded; quickstart command updated
+- [ ] shop: redesign or replace `TIMEOUT_AS_FAILURE` (disqualified as drafted); row V2 recorded
 
 ## Phase 5 — Gate, then open-source launch (DESIGN §8 step 3)
 
@@ -190,7 +193,7 @@ Done when Priya's Day 0 and Day 1 (DESIGN §3) work as written: `init`, `doctor`
 - [ ] shop: `worker` and `rabbitmq` — ledger entries, dead-letter queue, `parked` (business rule 5), unit and integration tests
 - [ ] shop: `otel-collector` and the SPEC telemetry table; `NO_OTEL` trap; row S10
 - [ ] shop: `UNBOUNDED_RETRY_QUEUE` and `RETRY_NO_BACKOFF` flags with bug proofs; rows V4, V5
-- [ ] shop: `POOL_LEAK` and `NO_RECONNECT` flags with bug proofs; rows V7, V8, S11
+- [ ] shop: `POOL_LEAK` flag with its bug proof; rows V7, V8 (`NO_RECONNECT`, built in Phase 3), S11
 - [ ] shop: `ACK_BEFORE_WRITE` and `REQUEUE_FOREVER` flags with bug proofs; rows V11, V12
 - [ ] v1.0 tag; DESIGN §3 journey re-walked on the shop and a second system
 
@@ -208,7 +211,7 @@ K3s moves out of DESIGN §8 step 4 so v1.0 ships compose-only ([ADR-0003](docs/a
 
 - [x] #54 ADR-0010 (accepted 2026-11-10): every scenario runs on every run; content addressing pins inputs for replay and never skips a scenario
 - [x] #61 design: ADR-0010 folded into DESIGN.md and PLAN.md
-- [ ] coordinator protocol: `kazu.coord.v1` Connect — lease a trial pair, expiry, report results
+- [ ] coordinator protocol: Connect — lease a trial pair, expiry, report results; its package name is decided here (DESIGN §1)
 - [ ] `kazu coordinator`: self-hosted, single process, state in SQLite
 - [ ] `kazu worker --coordinator <addr>`
 - [ ] verdict: history-informed starting trial count from stored records (never the verdict)
