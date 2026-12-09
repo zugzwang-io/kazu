@@ -36,6 +36,8 @@ scenarios:
       - { edge: checkout -> payments, fault: latency, delay: 300ms, jitter: 50ms, after: 20s, for: 30s }
       # Different kinds overlap freely: latency plus errors is a slow error.
       - { edge: checkout -> payments, fault: errors, rate: 10%, code: 503, after: 20s, for: 30s }
+      # down wins over every other fault on its edge: while it holds, connections are refused.
+      - { edge: checkout -> payments, fault: down, after: 30s, for: 5s }
       # The same kind on the same edge is accepted when the windows can't overlap.
       - { edge: checkout -> payments, fault: latency, delay: 1500ms, direction: request, after: 60s, for: 20s }
       # - { edge: checkout -> payments, fault: latency, delay: 1s, after: 40s }  # rejected: overlaps the first latency
@@ -48,7 +50,9 @@ scenarios:
       # bandwidth caps both directions by default, or just one.
       - { edge: checkout -> postgres, fault: bandwidth, limit: 256kbps, direction: both, after: 20s, for: 30s }
       - { edge: payments -> fraud, fault: bandwidth, limit: 1.5mbps, direction: request, after: 20s, for: 30s }
+      # - { edge: checkout -> postgres, fault: errors, rate: 1%, code: 503 }  # rejected: a tcp edge carries bytes, not requests
 
+  # Process faults go on a service, network faults on edges (a service stands for every edge into it).
   payments-crashes:
     faults:
       # crash keeps the container down for its for, then Kazu restarts it.
@@ -77,8 +81,10 @@ scenarios:
     not_exercised: warn
     faults:
       # errors takes an HTTP status as a number, a gRPC code by name.
+      # Without for, a fault lasts until traffic ends.
       - { edge: payments -> fraud, fault: errors, rate: 1%, code: UNAVAILABLE, after: 20s }
     checks:
+      # no_regression compares head against base, within a tolerance.
       - name: payments_errors
         no_regression: { service: payments, measure: error_rate, within: 10% }
         requires:
@@ -88,8 +94,10 @@ scenarios:
   # A scenario can override traffic and set env vars on any service.
   double-click:
     traffic: { command: [run, /load/double-click.js] }
-    env: { payments: { LOG_CHARGES: true } }
+    # Traffic decides how long a trial runs; there's no scenario duration, so set it through traffic's env.
+    env: { traffic: { DURATION: 180s }, payments: { LOG_CHARGES: true } }
     checks:
+      # sql passes when the query returns no rows: select the violations.
       # Counts only in trials where every requires condition held.
       - name: charged_once
         sql: { on: postgres, query: "select order_id from charges group by order_id having count(*) > 1" }

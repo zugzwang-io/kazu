@@ -72,6 +72,7 @@ func TestReference(t *testing.T) {
 	wantSlow := []config.Fault{
 		{Edge: pay, Kind: config.Latency, Direction: config.ResponseDirection, Delay: 300 * time.Millisecond, Jitter: 50 * time.Millisecond, After: 20 * time.Second, For: 30 * time.Second},
 		{Edge: pay, Kind: config.Errors, Rate: 10, Code: "503", After: 20 * time.Second, For: 30 * time.Second},
+		{Edge: pay, Kind: config.Down, After: 30 * time.Second, For: 5 * time.Second},
 		{Edge: pay, Kind: config.Latency, Direction: config.RequestDirection, Delay: 1500 * time.Millisecond, After: time.Minute, For: 20 * time.Second},
 	}
 	if !reflect.DeepEqual(slow.Faults, wantSlow) {
@@ -140,7 +141,11 @@ func TestReference(t *testing.T) {
 	if double.Faults != nil || double.Traffic == nil || !reflect.DeepEqual(double.Traffic.Command, []string{"run", "/load/double-click.js"}) || double.Traffic.Volumes != nil {
 		t.Errorf("double-click = %+v, traffic %+v", double, double.Traffic)
 	}
-	if want := []config.ServiceEnv{{Service: "payments", Vars: map[string]string{"LOG_CHARGES": "true"}}}; !reflect.DeepEqual(double.Env, want) {
+	wantEnv := []config.ServiceEnv{
+		{Service: "traffic", Vars: map[string]string{"DURATION": "180s"}},
+		{Service: "payments", Vars: map[string]string{"LOG_CHARGES": "true"}},
+	}
+	if !reflect.DeepEqual(double.Env, wantEnv) {
 		t.Errorf("double-click env = %+v", double.Env)
 	}
 	charged := double.Checks[0]
