@@ -4,7 +4,7 @@ A small checkout system with **realistic resilience mechanisms and bugs you can 
 
 1. **The thing Kazu is built against.** Build step 1 targets `checkout → payments → postgres`; later steps add services as Kazu gains features.
 2. **Kazu's test oracle.** Every Kazu PR runs the shop the way a customer would and asserts the results (see "How Kazu's PRs use the shop").
-3. **The quickstart demo.** `cd examples/shop && kazu run payments_slow --base TAG=dev --head TAG=dev --head SHOP_BUG_TIMEOUT_AS_FAILURE=1`: one bug switched on in head, one regression found.
+3. **The quickstart demo.** `cd examples/shop && kazu run payments_db_down --base TAG=dev --head TAG=dev --head SHOP_BUG_NO_RECONNECT=1`: one bug switched on in head, one regression found.
 
 It is laid out exactly like a customer repo (DESIGN.md §4.1): the **system** in `docker-compose.yml`, **traffic** as the k6 template, **checks** in `checks/` for Kazu's Python SDK image, and **`kazu.yaml`**. It follows the packaging rules Kazu asks of customers, which are Antithesis's rules: a complete, isolated system, no outbound internet, services reach each other by name.
 
@@ -170,7 +170,7 @@ CI runs the suite once per bug flag with the flag on. A flag that makes any test
 Each flag is an env var read at startup, passed through compose interpolation (`SHOP_BUG_X: ${SHOP_BUG_X:-}`), so base and head are the same images with different variables (DESIGN.md §4.1):
 
 ```
-kazu run payments_slow --base TAG=dev --head TAG=dev --head SHOP_BUG_TIMEOUT_AS_FAILURE=1
+kazu run payments_db_down --base TAG=dev --head TAG=dev --head SHOP_BUG_NO_RECONNECT=1
 ```
 
 Each is a mistake a reasonable developer could make in a reviewed PR, and must pass the test suite above. These are draft definitions, finalised as each flag is coded.
@@ -184,7 +184,7 @@ Each is a mistake a reasonable developer could make in a reviewed PR, and must p
 | `SHOP_BUG_RETRY_NO_BACKOFF` | checkout | "Payments is flaky, retry harder": up to 10 attempts, no backoff | Retry tests mock payments and pass; the harm is load on a struggling dependency |
 | `SHOP_BUG_SHARED_POOL` | checkout | Holds its database connection while calling payments, to update the order in the same transaction | Correct results; pool starvation needs concurrency and a slow dependency |
 | `SHOP_BUG_POOL_LEAK` | payments | When the fraud call fails, returns 503 without releasing its database connection until a 5 s timeout | Correct results; the pool only drains under concurrent load |
-| `SHOP_BUG_NO_RECONNECT` | payments | Opens one `pgx.Conn` at startup "for performance" instead of a pool, and never redials | Tests never restart the database mid-test |
+| `SHOP_BUG_NO_RECONNECT` | payments | Never redials its database after its connections drop, so orders placed after a database outage never get paid | Tests never restart the database mid-test |
 | `SHOP_BUG_RACE_P=<p>` | payments | With probability `p` per request, skips the advisory lock, leaving a bare check-then-insert. Uses the service's own unseeded RNG on purpose: nondeterminism Kazu does not control | **Likely disqualified as drafted:** the step-1 suite already sends concurrent duplicate requests (ten at once per key, in the integration and store tests), so it would catch the bare check-then-insert. Redesign before step 3; V9, S5 and S6 and the verdict spike depend on it. S6 stops using the race when it is redesigned in the Phase 5 shop-rows PR |
 | `SHOP_BUG_NO_SHEDDING` | payments | The concurrency limit is removed "to stop rejecting customers"; requests queue instead | Correct results; queueing only hurts near capacity |
 | `SHOP_BUG_ACK_BEFORE_WRITE` | worker | Acks the message, then writes ledger entries, with a fixed 50 ms gap | Needs a crash in that window |
@@ -198,7 +198,7 @@ Off by default. These exist for the mechanics rows: they test Kazu's own safety 
 
 | Trap | What it does | What Kazu must do |
 |---|---|---|
-| `SHOP_TRAP_PAYMENTS_BY_IP` | Checkout reaches payments by its static IP instead of the name `payments`, so the hosts-file alias never applies | Report every fault on `checkout -> payments` as **not exercised**, never `pass` |
+| `SHOP_TRAP_PAYMENTS_BY_IP` | Checkout resolves `payments` through Docker's DNS server directly, so the hosts-file alias never applies. Compose only | Report every fault on `checkout -> payments` as **not exercised**, never `pass` |
 | `SHOP_TRAP_SCHEMA_V2` | Adds a `currency` column to `orders`; the safety config has one check that reads it | When base runs without the flag, judge that check on head: `pass` when head passes it, labelled **incompatible with base** |
 | `SHOP_TRAP_NO_OTEL` | Services export telemetry nowhere | Report every metric check as **no data**, never `pass` |
 
@@ -230,14 +230,14 @@ Amplified parameters, chosen so a bug shows up within a ~90 s trial: the 50 ms a
 
 ## Mechanics rows
 
-Configs written for the test (in `safety/`), each targeting one of Kazu's own mechanics.
+Configs written for the test, one file per row (`safety/<row>.yaml`, run with `kazu run -f safety/<row>.yaml`), each targeting one of Kazu's own mechanics.
 
 | # | Base | Head | Scenario | Expected | Tests | Step |
 |---|---|---|---|---|---|---|
 | S1 | trap `PAYMENTS_BY_IP` | trap `PAYMENTS_BY_IP` | latency on `checkout -> payments` | **not exercised**, never `pass` | The landed check: no false pass when a fault can't land | 1 |
 | S2 | — | — | `down` on `payments -> postgres` only | `pass`; proxy counters show checkout's database traffic untouched | Per-edge routing: one caller's alias doesn't leak to another | 1 |
 | S3 | — | — | an `after_requests` trigger on `checkout -> postgres` (TCP) | **config error** before any trial | Request-count triggers are rejected on TCP edges | 1 |
-| S14 | — | `TIMEOUT_AS_FAILURE` | `payments_slow` | `REGRESSED`, caught by the "failed order with a charge" `sql` check | Base vs head: a check that passes on base and fails on head is a regression, so a Kazu that passes everything fails the gate | 1 |
+| S14 | — | `NO_RECONNECT` | `down` on `payments -> postgres` for 15 s | `REGRESSED`, caught by a `sql` check that passes on base (payments reconnects and keeps charging) and fails on head (orders placed after the outage never get paid), such as "the most recent orders all reached `paid`". Orders placed during the outage stay `pending` on both sides (payments answers 500), and on base they only reach `paid` once the reconciler re-sends them, so the check leaves them out; the shop PR pins the exact query and proves it | Base vs head: a check that passes on base and fails on head is a regression, so a Kazu that passes everything fails the gate | 1 |
 | S4 | `RETRY_NEW_KEY` | `RETRY_NEW_KEY` | `payments_slow` | `pass` (violation in both) | Regression, not violation, gates | 3 |
 | S5 | `RACE_P`, at the rate below | `RACE_P`, at the same rate | `double_click`, a fixed 14 pairs | fails: **fails intermittently on head** | A check that fails in any head trial fails, even when base flakes too | 3 |
 | S6 | — | a head made worse on a measure by more than the tolerance; redesigned in the Phase 5 shop-rows PR | set with the redesign | `REGRESSED` once enough pairs are in | Statistical power of adaptive trials, on a relative check: a pass/fail check is never undecided, so the race no longer tests it | 3 |
@@ -256,7 +256,7 @@ Configs written for the test (in `safety/`), each targeting one of Kazu's own me
 Every Kazu PR runs the shop as a customer would (DESIGN.md §8, "Testing Kazu"): the PR's own `kazu` binary and SDK images, in the GitHub Actions workflow `kazu init --ci github` writes for customers, sharded across about 10 jobs. Rows join the gate in the build step that delivers what they need.
 
 1. **Shop test suite per bug flag:** every flag must pass the shop's own tests (ground rule 1).
-2. **Shop bug proofs:** each flag also has a plain Go test showing the bug happens without Kazu (for example, `TIMEOUT_AS_FAILURE` against a slow payments that completes leaves a charge on a failed order), so a failing row says whether the shop or Kazu broke.
+2. **Shop bug proofs:** each flag also has a plain Go test showing the bug happens without Kazu (for example, with `NO_RECONNECT`, a database restarted mid-test leaves every later order unpaid), so a failing row says whether the shop or Kazu broke.
 3. **Bug and mechanics rows:** a small Go asserter, not Kazu, compares each row's JSON result with `expectations.yaml`. Any mismatch blocks the merge, including a recorded miss that is suddenly caught (update the record deliberately) or a caught bug that is suddenly missed (a Kazu regression).
 
 Statistical rows are made decisive for gating: V9 uses a race probability high enough that detection is near certain, and S7's 20 repeats run as 20 shards. S5 needs both sides mixed: the race's rate is set so that a trial fails about half the time, and the row runs a fixed 14 pairs, so each side is mixed in all but about 1 run in 8,200 and the row misses in about 1 run in 4,100. A per-trial rate anywhere from about 0.42 to 0.58 keeps the miss rate under 1 in 1,000 at 14 pairs; that band is the acceptance test for the redesigned flag, and the exact rate is set in the Phase 5 shop-rows PR, with the flag's redesign.
@@ -279,9 +279,9 @@ Each row runs with a fixed `--seed`, so a failing row prints the `kazu replay` c
 ```
 examples/shop/
   SPEC.md                 # this file
-  kazu.yaml               # step 2
+  kazu.yaml               # step 1; the full config in step 2
   checks/shop.py          # step 2; mounted into the kazu-python SDK image
-  safety/                 # targeted configs for the mechanics rows
+  safety/                 # one config per mechanics row: safety/<row>.yaml
   expectations.yaml       # recorded outcomes of every row
   go.mod                  # own module, so the example reads like a customer repo
   docker-compose.yml
@@ -304,10 +304,10 @@ A separate Go module keeps the services' dependencies out of Kazu's `go.mod`, an
 
 | Step | Shop adds | Rows |
 |---|---|---|
-| 1 | `checkout` (with reconciler), `payments` (with shedding), `postgres`, `fakestripe`, schema, compose, the shop test suite; `load/traffic.js` with the Kazu config; `PAYMENTS_BY_IP` trap with the e2e gate | V0, S1–S3, S14 |
-| 2 | `kazu.yaml` + `checks/shop.py`; `fraud` (gRPC); the per-flag test run; redesign or replace `RETRY_NEW_KEY` and `TIMEOUT_AS_FAILURE`, which the integration suite catches (V1, V2 and the quickstart use them; mechanics rows S4 and S12 can keep them, since those rows test Kazu, not the bug) | V1, V2 |
-| 3 | `NO_DEADLINE_PROPAGATION`, `SHARED_POOL`, `RACE_P`, `NO_SHEDDING`, `SCHEMA_V2` trap, `expectations.yaml` asserter | V3, V6, V9, V10, S4–S9 |
-| 4 | `worker`, `rabbitmq`, `otel-collector` and telemetry, `UNBOUNDED_RETRY_QUEUE`, `RETRY_NO_BACKOFF`, `POOL_LEAK`, `NO_RECONNECT`, `ACK_BEFORE_WRITE`, `REQUEUE_FOREVER`, `NO_OTEL` trap, `k8s/rendered/` | V4, V5, V7, V8, V11, V12, S10–S13 |
+| 1 | `checkout` (with reconciler), `payments` (with shedding), `postgres`, `fakestripe`, schema, compose, the shop test suite; `load/traffic.js` with the step-1 `kazu.yaml`; `NO_RECONNECT`; `PAYMENTS_BY_IP` trap; `expectations.yaml` and its asserter, with the e2e gate | V0, S1–S3, S14 |
+| 2 | the full `kazu.yaml` + `checks/shop.py`; `fraud` (gRPC); the per-flag test run; redesign or replace `RETRY_NEW_KEY` and `TIMEOUT_AS_FAILURE`, which the integration suite catches (V1 and V2 use them; mechanics rows S4 and S12 can keep them, since those rows test Kazu, not the bug) | V1, V2 |
+| 3 | `NO_DEADLINE_PROPAGATION`, `SHARED_POOL`, `RACE_P`, `NO_SHEDDING`, `SCHEMA_V2` trap | V3, V6, V9, V10, S4–S9 |
+| 4 | `worker`, `rabbitmq`, `otel-collector` and telemetry, `UNBOUNDED_RETRY_QUEUE`, `RETRY_NO_BACKOFF`, `POOL_LEAK`, `ACK_BEFORE_WRITE`, `REQUEUE_FOREVER`, `NO_OTEL` trap, `k8s/rendered/` | V4, V5, V7, V8, V11, V12, S10–S13 |
 
 Bug rows run the shop's whole config, which uses only what Kazu implements: the schema accepts only what's built before the first release, so a scenario or check Kazu can't run yet is added when it can, and its rows are marked skipped in `expectations.yaml` until then.
 

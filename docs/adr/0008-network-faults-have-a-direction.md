@@ -132,7 +132,7 @@ On `tcp` edges there are no requests. There, `reset` draws each connection once,
 
 ### The landed check counts an effect, not an attempt
 
-Each proxy keeps applied-fault counters per fault and per direction. They arrive in proxy 4/5, are read through the control service in 5/5, and are written to the run record. A fault is **applied** only when it changed what a side saw:
+Each proxy keeps applied-fault counters per fault and per direction. They arrive with the fault program, are read through the control service, and are written to the run record. A fault is **applied** only when it changed what a side saw:
 
 | Fault | Applied when |
 |---|---|
@@ -175,6 +175,7 @@ Deviations, recorded in DESIGN §6.7 on acceptance:
 4. `timeout` is dropped. A sampled `latency` is already in the backlog. A request that is never delivered at all is reachable only with a partition that has no `for`.
 5. After review: `reset` takes `request` or `response` (default `request`), and draws per request on `http`/`grpc` edges.
 6. Amended 2026-11-26: the same-kind overlap rule covers every fault type; the target is the edge for network and HTTP faults and the service for process and resource faults. A crash takes `for` (down for its `for`, then restarted; open-ended without one), and `restart_after` is removed. The window covers Kazu's own action (the kill and the restart it issues), not the service's recovery; how long the service takes to come back is system behaviour, so the check never depends on it. Only windows planned from wall-clock anchors are compared as intervals; a fault that depends on a request count is treated as running for the whole trial, unless sequenced after the other's end.
+7. Amended 2026-12-09: refusals are counted by a kernel packet-filter rule. While `down` is active, the proxy installs a rule in its own network namespace, on the edge's listening ports, that answers new connections with a TCP RST: the caller still gets a genuine `ECONNREFUSED` (definitely not processed), and the rule's counter is the exact per-edge refusal count. The proxy keeps resetting live connections itself and counts those. It programs the rule from Go over netlink (no `nft` binary in the image), and Kazu's compose rewrite gives the proxy container the `NET_ADMIN` capability; customer services get no privileges. Chaos Mesh and Pumba inject network faults the same way (iptables with `NET_ADMIN`); Toxiproxy closes its listener and counts nothing. The PR that builds the refusal rule, before `down` itself, proves with a test that the rule yields `ECONNREFUSED`, that its counter increments once per attempt, and that it works on Colima and a GitHub-hosted runner; if any of that fails, the decision is reopened, with no fallback to counting resets alone.
 
 ## Consequences
 
@@ -189,12 +190,12 @@ Deviations, recorded in DESIGN §6.7 on acceptance:
 - The validator rejects same-kind overlap by the rule above.
 - `crash` takes `for` (down that long, then restarted); `restart_after` is removed, with a "did you mean" hint.
 - Until a kind's PR implements `direction`, the planner rejects it on that kind (ADR-0007).
-- This lands as one small config PR ahead of proxy 2/5. It updates the schema tests, the type tests, the validator and its tests that use `timeout`, and the "did you mean" error list.
+- This lands as one small config PR ahead of the `latency` PR. It updates the schema tests, the type tests, the validator and its tests that use `timeout`, and the "did you mean" error list.
 
 **PRs that change:**
-- **Proxy 2/5 (`latency`):** delay plus jitter per chunk in the fault's `direction` (default `response`), seeded. Error answers the proxy writes later pass through it. This closes PLAN.md's open latency decision.
-- **Proxy 3/5 (`down`):** asserts that `direction` is rejected and that `down` wins over every other fault.
-- **Proxy 4/5 (fault program, applied counters):** the per-direction pipeline with the partition's read and write gates, the stage order, and counters with a direction label.
+- **The `latency` PR:** delay plus jitter per chunk in the fault's `direction` (default `response`), seeded. Error answers the proxy writes later pass through it. This closes PLAN.md's open latency decision.
+- **The `down` PR:** asserts that `direction` is rejected and that `down` wins over every other fault.
+- **The fault program (applied counters):** the per-direction pipeline with the partition's read and write gates, the stage order, and counters with a direction label.
 - **The PLAN bullet "proxy: `blackhole`, `reset`, `bandwidth`"** becomes "`partition`, `reset`, `bandwidth`", with the partition rules above and `reset`'s connection draw on `tcp` edges. The per-request draw on `http`/`grpc` edges needs the HTTP mode's request counter.
 - **The PLAN bullet "proxy: `errors` (rate, code) and `timeout` (rate)"** becomes "`errors` (rate, code)".
 
