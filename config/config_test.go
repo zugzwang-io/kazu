@@ -2,7 +2,10 @@ package config_test
 
 import (
 	"fmt"
+	"os"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +91,9 @@ func TestReference(t *testing.T) {
 	if !reflect.DeepEqual(directions, wantDirections) {
 		t.Errorf("flaky-network directions = %q", directions)
 	}
+	if len(flaky.Faults) != 4 {
+		t.Fatalf("flaky-network faults = %+v", flaky.Faults)
+	}
 	if f := flaky.Faults; f[0].Rate != 5 || f[2].Limit != 256_000 || f[3].Limit != 1_500_000 {
 		t.Errorf("flaky-network faults = %+v", f)
 	}
@@ -115,8 +121,8 @@ func TestReference(t *testing.T) {
 	if f := crashes.Faults[3]; f.Service != "postgres" || f.Kind != config.Down || f.After != 2*time.Second {
 		t.Errorf("down = %+v", f)
 	}
-	if c := crashes.Checks; len(c) != 1 || c[0].Name != "recovers-5" || c[0].Recovers.Service != "payments" || c[0].NotExercised != config.Warn || c[0].Requires != nil {
-		t.Errorf("payments-crashes checks = %+v, want recovers-5, numbered after the 4 top-level checks, at warn", c)
+	if c := crashes.Checks; len(c) != 1 || c[0].Name != "recovers-5" || c[0].Recovers.Service != "payments" || c[0].Requires != nil {
+		t.Errorf("payments-crashes checks = %+v, want recovers-5, numbered after the 4 top-level checks", c)
 	}
 
 	starved, _ := cfg.Scenario("starved-postgres")
@@ -129,12 +135,12 @@ func TestReference(t *testing.T) {
 	}
 
 	rare, _ := cfg.Scenario("rare-errors")
-	if f := rare.Faults[0]; rare.NotExercised != config.Warn || f.Rate != 1 || f.Code != "UNAVAILABLE" {
+	if f := rare.Faults[0]; rare.NotExercised != config.Warn || f.Rate != 1 || f.Code != "UNAVAILABLE" || f.For != 0 {
 		t.Errorf("rare-errors = %+v", rare)
 	}
-	wantPayErrors := []config.Requirement{{Kind: config.RequestsRequirement, Requests: &config.Requests{Service: "payments", Min: 200}}}
-	if c := rare.Checks[0]; c.Name != "payments_errors" || *c.NoRegression != (config.NoRegression{Service: "payments", Measure: config.ErrorRate, Within: 10}) || c.NotExercised != config.Fail || !reflect.DeepEqual(c.Requires, wantPayErrors) {
-		t.Errorf("payments_errors = %+v, requires %+v", c, c.Requires)
+	wantP99 := []config.Requirement{{Kind: config.RequestsRequirement, Requests: &config.Requests{Service: "payments", Min: 200}}}
+	if c := rare.Checks[0]; c.Name != "payments_p99" || *c.NoRegression != (config.NoRegression{Service: "payments", Measure: config.P99, Within: 10}) || c.NotExercised != config.Fail || !reflect.DeepEqual(c.Requires, wantP99) {
+		t.Errorf("payments_p99 = %+v, requires %+v", c, c.Requires)
 	}
 
 	double, _ := cfg.Scenario("double-click")
@@ -178,7 +184,7 @@ func TestReference(t *testing.T) {
 	if h := cfg.Checks[1].HTTP; h == nil || *h != wantHTTP {
 		t.Errorf("http check = %+v", h)
 	}
-	if slo := cfg.Checks[2].SLO; *slo != (config.SLO{Service: "checkout", Measure: config.P99, MaxLatency: 250 * time.Millisecond}) {
+	if slo := cfg.Checks[2].SLO; *slo != (config.SLO{Service: "checkout", Measure: config.ErrorRate, MaxRate: 1}) {
 		t.Errorf("slo = %+v", slo)
 	}
 	if m := cfg.Checks[3].Metric; m.Min == nil || *m.Min != 1 || m.Max == nil || *m.Max != 20 || m.Within != nil || m.NoData != config.Warn {
@@ -191,6 +197,39 @@ func TestReference(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg.Suites, wantSuites) {
 		t.Errorf("suites = %+v", cfg.Suites)
+	}
+}
+
+// Each commented-out line in reference.yaml (code, then its own trailing
+// comment) is an alternative the file can't hold alongside what it uses: put
+// back, the file no longer loads, and a line marked rejected is the one
+// reported.
+func TestReferenceAlternativesDontLoad(t *testing.T) {
+	src, err := os.ReadFile("testdata/reference.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(src), "\n")
+	commented := regexp.MustCompile(`^(\s*)# (\S.*?)\s+# (.*)$`)
+	found := 0
+	for i, line := range lines {
+		m := commented.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		found++
+		restored := slices.Clone(lines)
+		restored[i] = m[1] + m[2]
+		_, err := config.Parse("reference.yaml", []byte(strings.Join(restored, "\n")))
+		switch {
+		case err == nil:
+			t.Errorf("line %d, put back, still loads: %s", i+1, m[2])
+		case strings.HasPrefix(m[3], "rejected:") && !strings.Contains(err.Error(), fmt.Sprintf("reference.yaml:%d:", i+1)):
+			t.Errorf("line %d, put back, isn't the line reported:\n%v", i+1, err)
+		}
+	}
+	if found != 5 {
+		t.Errorf("found %d commented-out lines, want 5", found)
 	}
 }
 
@@ -265,6 +304,13 @@ func TestFormats(t *testing.T) {
 	cfg := parse(t, "checks: [ { no_regression: { service: payments, measure: p99, within: 150% } } ]\n")
 	if w := cfg.Checks[0].NoRegression.Within; w != 150 {
 		t.Errorf("within 150%% = %v", w)
+	}
+	cfg = parse(t, "checks: [ { slo: { service: payments, measure: error_rate, max: 1% } }, { metric: { query: up, within: 50% } } ]\n")
+	if slo := cfg.Checks[0].SLO; slo.MaxRate != 1 || slo.MaxLatency != 0 {
+		t.Errorf("slo error_rate max 1%% = %+v", slo)
+	}
+	if w := cfg.Checks[1].Metric.Within; w == nil || *w != 50 {
+		t.Errorf("metric within 50%% = %v", w)
 	}
 }
 

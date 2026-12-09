@@ -3,7 +3,7 @@
 
 # A compose file, or a directory of rendered Kubernetes manifests.
 system: docker-compose.yml
-# system: { manifests: ./k8s/rendered }
+# system: { manifests: ./k8s/rendered }  # instead of the compose file
 
 traffic:
   image: grafana/k6:1.0.0
@@ -32,11 +32,11 @@ scenarios:
 
   slow-payments:
     faults:
-      # latency delays the response by default.
-      - { edge: checkout -> payments, fault: latency, delay: 300ms, jitter: 50ms, after: 20s, for: 30s }
+      # response is latency's default: the callee acts on time and the answer is late.
+      - { edge: checkout -> payments, fault: latency, delay: 300ms, jitter: 50ms, direction: response, after: 20s, for: 30s }
       # Different kinds overlap freely: latency plus errors is a slow error.
       - { edge: checkout -> payments, fault: errors, rate: 10%, code: 503, after: 20s, for: 30s }
-      # down wins over every other fault on its edge: while it holds, connections are refused.
+      # down wins over every other fault on its edge: new connections are refused, live ones reset.
       - { edge: checkout -> payments, fault: down, after: 30s, for: 5s }
       # The same kind on the same edge is accepted when the windows can't overlap.
       - { edge: checkout -> payments, fault: latency, delay: 1500ms, direction: request, after: 60s, for: 20s }
@@ -44,8 +44,8 @@ scenarios:
 
   flaky-network:
     faults:
-      # reset cuts while the request is sent by default; response cuts the answer instead.
-      - { edge: checkout -> payments, fault: reset, rate: 5%, after: 20s, for: 30s }
+      # reset cuts the request before the callee sees it by default; response cuts the answer instead.
+      - { edge: checkout -> payments, fault: reset, rate: 5%, direction: request, after: 20s, for: 30s }
       - { edge: payments -> fraud, fault: reset, rate: 2%, direction: response, after: 20s, for: 30s }
       # bandwidth caps both directions by default, or just one.
       - { edge: checkout -> postgres, fault: bandwidth, limit: 256kbps, direction: both, after: 20s, for: 30s }
@@ -57,7 +57,7 @@ scenarios:
     faults:
       # crash keeps the container down for its for, then Kazu restarts it.
       - { name: first-crash, service: payments, fault: crash, after_requests: 200, for: 5s }
-      # A request-count fault overlaps any same-kind fault unless one is sequenced after the other's end.
+      # A request-count fault is treated as overlapping every same-kind fault on its target, unless one is sequenced after the other's end.
       - { name: second-crash, service: payments, fault: crash, from: first-crash, after: 30s, for: 5s }
       # - { service: payments, fault: crash, after: 60s, for: 5s }  # rejected: may overlap first-crash
       # partition holds bytes both ways and takes no direction; { start: } counts from a fault's start.
@@ -65,10 +65,9 @@ scenarios:
       # A list waits for the latest of its anchors.
       - { service: postgres, fault: down, from: [first-crash, { start: second-crash }], after: 2s, for: 5s }
     checks:
-      # A check's not_exercised warns instead of failing when its signal never shows up.
-      - { recovers: { service: payments, within: 30s }, not_exercised: warn }
+      - recovers: { service: payments, within: 30s }
 
-  # Resource faults of different kinds share one service.
+  # Process faults of different kinds share one service.
   starved-postgres:
     faults:
       - { service: postgres, fault: cpu, load: 90%, after: 20s, for: 30s }
@@ -80,13 +79,13 @@ scenarios:
   rare-errors:
     not_exercised: warn
     faults:
-      # errors takes an HTTP status as a number, a gRPC code by name.
+      # errors' code follows the edge's protocol: an HTTP status (503), or a gRPC code (UNAVAILABLE or 14).
       # Without for, a fault lasts until traffic ends.
       - { edge: payments -> fraud, fault: errors, rate: 1%, code: UNAVAILABLE, after: 20s }
     checks:
       # no_regression compares head against base, within a tolerance.
-      - name: payments_errors
-        no_regression: { service: payments, measure: error_rate, within: 10% }
+      - name: payments_p99
+        no_regression: { service: payments, measure: p99, within: 10% }
         requires:
           - requests: { service: payments, min: 200 }
         not_exercised: fail
@@ -112,10 +111,12 @@ checks:
     volumes: [./checks:/checks:ro]
     environment: [CHECKS_DB=postgres://postgres:dev@postgres/checkout]
   - { name: keyless_order_rejected, http: { on: checkout, method: POST, path: /orders, expect: { status: 400, body: Idempotency-Key } } }
-  - slo: { service: checkout, measure: p99, max: 250ms }
+  # slo is an absolute bound.
+  - slo: { service: checkout, measure: error_rate, max: 1% }
   - name: pool_size
     metric:
       query: max(db_pool_open_connections)
+      # Absolute bounds.
       min: 1
       max: 20
       # within: 50%  # relative to base instead; can't be combined with min or max
