@@ -87,7 +87,7 @@ Fault triggers count from traffic start, so the time before the first fault is t
 
 **No run tagging.** Every trial is a fresh, sealed system, so all of its data belongs to that trial and checks need no run-id filters.
 
-**Base and head.** One `kazu.yaml` describes both. They differ only in the variables the system file interpolates, usually image tags. Interpolation reads the `--base`/`--head` values and the project's `.env` file only, never the runner's environment, so base and head don't depend on the runner and a run replays:
+**Base and head.** One `kazu.yaml` describes both. They differ only in the variables the system file interpolates, usually image tags. Interpolation reads the `--base`/`--head` values and the project's `.env` file only, never the runner's environment, so base and head don't depend on the runner and a run replays. `${env:NAME}` secrets in `kazu.yaml` are separate and do read the runner's environment (§4.4). For example:
 
 ```
 kazu run --suite pr --base TAG=main-9c41e2 --head TAG=pr-a1f3c9
@@ -422,7 +422,7 @@ gate:                                 # not in the schema yet (joins with Phase 
 
 **One-shot jobs** are recognised from the system file itself (anything another service waits on with `service_completed_successfully`, or a Kubernetes Job), so their exit is expected, not a crash.
 
-**Secrets** are references (`${env:NAME}` or a file path), resolved at run time, never written to run records or logs. In CI they come from the CI's own secret store. The proxy needs secrets only to terminate TLS for request-level faults (a test CA) or to present a client certificate to an mTLS upstream; network faults never need any.
+**Secrets** are references (`${env:NAME}` or a file path), resolved at run time, never written to run records or logs. In CI they come from the CI's own secret store. `${env:NAME}` reads the runner's environment, unlike the system file's interpolation (§4.1): a secret is the same for base and head and is never recorded, so the runner's environment is the right source for it, and replay reads it again from the replaying runner's environment. The proxy needs secrets only to terminate TLS for request-level faults (a test CA) or to present a client certificate to an mTLS upstream; network faults never need any.
 
 ### 4.5 Faults
 
